@@ -2,7 +2,7 @@ use anyhow::Result;
 use rusqlite::{params, Connection, Row};
 
 use crate::models::{BrowseItem, MediaKind, TechInfo};
-use crate::queries::{ensure_genre, files, merge_renditions};
+use crate::queries::{ensure_genre, files, merge_renditions, stream_columns, streams_from_row};
 
 /// Same title + year = the same movie in multiple qualities.
 fn merge_movies(items: Vec<BrowseItem>) -> Vec<BrowseItem> {
@@ -63,16 +63,17 @@ pub fn finalize_movie(
     Ok(())
 }
 
-const MOVIE_SELECT: &str = "
+const MOVIE_SELECT: &str = concat!("
     SELECT f.id, f.mime, f.size, f.duration_ms, f.width, f.height,
            m.title, m.year,
            (SELECT group_concat(g.name, ', ') FROM movie_genres mg
              JOIN genres g ON g.id = mg.genre_id WHERE mg.file_id = f.id),
            (SELECT group_concat(d.name, ', ') FROM movie_directors md
              JOIN directors d ON d.id = md.director_id WHERE md.file_id = f.id),
-           f.art IS NOT NULL, m.rating, f.updated_at
+           f.art IS NOT NULL, m.rating, f.updated_at, m.imdb_id,
+           ", stream_columns!(), "
     FROM movies m JOIN files f ON f.id = m.file_id
-    WHERE f.status = 'ready'";
+    WHERE f.status = 'ready'");
 
 fn movie_from_row(row: &Row) -> rusqlite::Result<BrowseItem> {
     let mut item = BrowseItem::new(
@@ -91,6 +92,8 @@ fn movie_from_row(row: &Row) -> rusqlite::Result<BrowseItem> {
     item.has_art = row.get(10)?;
     item.rating = row.get(11)?;
     item.art_version = row.get(12)?;
+    item.imdb_id = row.get(13)?;
+    item.streams = streams_from_row(row, 14)?;
     Ok(item)
 }
 

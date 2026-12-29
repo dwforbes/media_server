@@ -186,6 +186,30 @@ Test with VLC (View → Playlist → Universal Plug'n'Play) or BubbleUPnP. The s
 announces itself over SSDP (every `ssdp_alive_secs`, default 120s, each announcement
 sent twice — multicast is lossy, wifi especially) and sends `ssdp:byebye` on shutdown.
 
+### What a UPnP client is told about an item
+
+Beyond the usual title, class, date, genre, director, artwork, size, duration and
+resolution, the DIDL-Lite carries what another system needs to catalogue an item or
+judge whether it can play it, without opening the file:
+
+| Where | What | Example |
+|---|---|---|
+| `<dc:language>` | audio languages of the best rendition, one element each (BCP 47) | `en` |
+| `<xbmc:uniqueidentifier>` | IMDb id: a movie's, an episode's own, or on a series container the series' | `tt0113277` |
+| `res@sampleFrequency`, `@nrAudioChannels`, `@bitsPerSample` | first audio track; bits for lossless only | `48000`, `6`, `24` |
+| `res@rms:videoCodec`, `@rms:audioCodec` | ffprobe's codec names; audio is the first track's | `hevc`, `eac3` |
+| `res@rms:videoBitDepth` | bits per component | `10` |
+| `res@rms:dynamicRange` | `sdr`, `hdr10`, `hlg`, `dolby-vision`, or `dolby-vision,` plus the format its base layer falls back to | `dolby-vision,hdr10` |
+| `res@rms:audioLanguages` | this file's audio languages, comma-separated in track order | `en,fr` |
+
+Namespaces: `xbmc` is `urn:schemas-xbmc-org:metadata-1-0/` (Kodi's, which reads the id
+back), `rms` is `urn:schemas-rust-mediaserver:metadata-1-0/`. The stream attributes sit
+on `<res>` because an item with several renditions has one `<res>` per file, each with
+its own. Anything unknown is left out rather than guessed: a missing `dynamicRange`
+means not probed, `sdr` means probed. Commentary tracks don't count towards the
+languages, subtitles aren't listed, and HDR10+ reports as `hdr10` (telling them apart
+takes decoding frames).
+
 ### When discovery misbehaves
 
 UPnP's weakness is that multicast discovery is the only standard entrance, and

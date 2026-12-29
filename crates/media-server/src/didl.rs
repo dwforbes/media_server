@@ -40,6 +40,14 @@ fn item_class(kind: MediaKind) -> &'static str {
     }
 }
 
+/// The IMDb id, in the element Kodi's UPnP library defined for it (and
+/// reads back): DIDL-Lite has no property of its own for one.
+fn render_imdb_id(out: &mut String, imdb_id: Option<&str>) {
+    if let Some(id) = imdb_id.and_then(crate::http::imdb_title_id) {
+        out.push_str(&format!("<xbmc:uniqueidentifier>{id}</xbmc:uniqueidentifier>"));
+    }
+}
+
 /// protocolInfo fourth field: seek-by-byte-range supported, no conversion.
 pub const DLNA_FEATURES: &str =
     "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000";
@@ -90,6 +98,10 @@ fn render_item(out: &mut String, id: &str, parent: &str, item: &BrowseItem, base
             "<upnp:episodeNumber>{episode}</upnp:episodeNumber>"
         ));
     }
+    for language in item.streams.audio_languages.iter().flat_map(|l| l.split(',')) {
+        out.push_str(&format!("<dc:language>{}</dc:language>", xml_escape(language)));
+    }
+    render_imdb_id(out, item.imdb_id.as_deref());
     if item.has_art {
         out.push_str(&format!(
             r#"<upnp:albumArtURI dlna:profileID="JPEG_TN">{base_url}/art/{}</upnp:albumArtURI>"#,
@@ -119,9 +131,35 @@ fn render_res(out: &mut String, r: &media_db::Rendition, base_url: &str) {
     if let (Some(w), Some(h)) = (r.width, r.height) {
         attrs.push_str(&format!(r#" resolution="{w}x{h}""#));
     }
+    // The audio figures have standard attributes; codecs and the picture's
+    // depth and range have none, so those are in this server's namespace
+    // (documented in the README). On <res> because they differ between
+    // renditions of one item. Unknown ones are left out.
+    let s = &r.streams;
+    for (name, value) in [
+        ("sampleFrequency", s.audio_sample_rate),
+        ("bitsPerSample", s.audio_bit_depth),
+        ("nrAudioChannels", s.audio_channels),
+        ("rms:videoBitDepth", s.video_bit_depth),
+    ] {
+        if let Some(value) = value {
+            attrs.push_str(&format!(r#" {name}="{value}""#));
+        }
+    }
+    for (name, value) in [
+        ("rms:videoCodec", &s.video_codec),
+        ("rms:audioCodec", &s.audio_codec),
+        ("rms:dynamicRange", &s.dynamic_range),
+        ("rms:audioLanguages", &s.audio_languages),
+    ] {
+        if let Some(value) = value {
+            attrs.push_str(&format!(r#" {name}="{}""#, xml_escape(value)));
+        }
+    }
     out.push_str(&format!("<res {attrs}>{}/media/{}</res>", xml_escape(base_url), r.file_id));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_container(
     out: &mut String,
     id: &str,
@@ -129,6 +167,7 @@ fn render_container(
     title: &str,
     class: &str,
     art_item: Option<i64>,
+    imdb_id: Option<&str>,
     base_url: &str,
 ) {
     out.push_str(&format!(
@@ -138,6 +177,7 @@ fn render_container(
     ));
     out.push_str(&format!("<dc:title>{}</dc:title>", xml_escape(title)));
     out.push_str(&format!("<upnp:class>{class}</upnp:class>"));
+    render_imdb_id(out, imdb_id);
     if let Some(art) = art_item {
         out.push_str(&format!(
             r#"<upnp:albumArtURI dlna:profileID="JPEG_TN">{base_url}/art/{art}</upnp:albumArtURI>"#
@@ -149,12 +189,12 @@ fn render_container(
 /// Render entries as a DIDL-Lite document.
 pub fn render(entries: &[Entry], base_url: &str) -> String {
     let mut out = String::from(
-        r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/">"#,
+        r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/" xmlns:xbmc="urn:schemas-xbmc-org:metadata-1-0/" xmlns:rms="urn:schemas-rust-mediaserver:metadata-1-0/">"#,
     );
     for entry in entries {
         match entry {
-            Entry::Container { id, parent, title, class, art_item } => {
-                render_container(&mut out, id, parent, title, class, *art_item, base_url)
+            Entry::Container { id, parent, title, class, art_item, imdb_id } => {
+                render_container(&mut out, id, parent, title, class, *art_item, imdb_id.as_deref(), base_url)
             }
             Entry::Item { id, parent, item } => {
                 render_item(&mut out, id, parent, item, base_url)
@@ -163,4 +203,101 @@ pub fn render(entries: &[Entry], base_url: &str) -> String {
     }
     out.push_str("</DIDL-Lite>");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use media_db::StreamInfo;
+
+    fn movie() -> BrowseItem {
+        let mut item = BrowseItem::new(7, MediaKind::Movies, "Heat".into(), "video/mp4".into(), 9);
+        item.imdb_id = Some("tt0113277".into());
+        item.streams = StreamInfo {
+            video_codec: Some("hevc".into()),
+            audio_codec: Some("eac3".into()),
+            audio_channels: Some(6),
+            audio_sample_rate: Some(48000),
+            audio_bit_depth: None,
+            video_bit_depth: Some(10),
+            dynamic_range: Some("dolby-vision,hdr10".into()),
+            audio_languages: Some("en,fr".into()),
+        };
+        item
+    }
+
+    fn didl(item: BrowseItem) -> String {
+        render(&[Entry::Item { id: "it:7".into(), parent: "mv:all".into(), item }], "http://h:1")
+    }
+
+    /// Element and attribute names a namespace-aware parser would reject
+    /// for want of a declaration.
+    fn undeclared(xml: &str) -> Vec<String> {
+        use quick_xml::{events::Event, name::ResolveResult, NsReader};
+        let mut reader = NsReader::from_str(xml);
+        let mut out = Vec::new();
+        loop {
+            match reader.read_event().unwrap() {
+                Event::Eof => return out,
+                Event::Start(e) => {
+                    if let ResolveResult::Unknown(p) = reader.resolver().resolve_element(e.name()).0 {
+                        out.push(String::from_utf8(p).unwrap());
+                    }
+                    for a in e.attributes() {
+                        if let ResolveResult::Unknown(p) = reader.resolver().resolve_attribute(a.unwrap().key).0 {
+                            out.push(String::from_utf8(p).unwrap());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn an_item_says_what_its_streams_are() {
+        let xml = didl(movie());
+        assert!(xml.contains("<dc:language>en</dc:language><dc:language>fr</dc:language>"), "{xml}");
+        assert!(xml.contains("<xbmc:uniqueidentifier>tt0113277</xbmc:uniqueidentifier>"), "{xml}");
+        for attr in [
+            r#"sampleFrequency="48000""#,
+            r#"nrAudioChannels="6""#,
+            r#"rms:videoBitDepth="10""#,
+            r#"rms:videoCodec="hevc""#,
+            r#"rms:audioCodec="eac3""#,
+            r#"rms:dynamicRange="dolby-vision,hdr10""#,
+            r#"rms:audioLanguages="en,fr""#,
+        ] {
+            assert!(xml.contains(attr), "{attr} in {xml}");
+        }
+        assert!(!xml.contains("bitsPerSample"), "an unknown figure is left out");
+        assert_eq!(undeclared(&xml), Vec::<String>::new());
+    }
+
+    #[test]
+    fn each_rendition_describes_its_own_file() {
+        let mut item = movie();
+        let mut hd = item.primary_rendition();
+        hd.file_id = 8;
+        hd.streams.video_codec = Some("h264".into());
+        hd.streams.dynamic_range = Some("sdr".into());
+        item.renditions.push(hd);
+        let xml = didl(item);
+        let res: Vec<&str> = xml.split("<res ").skip(1).collect();
+        assert_eq!(res.len(), 2);
+        assert!(res[0].contains(r#"rms:videoCodec="hevc""#) && res[0].contains("/media/7<"));
+        assert!(res[1].contains(r#"rms:videoCodec="h264""#) && res[1].contains("/media/8<"));
+        assert!(res[1].contains(r#"rms:dynamicRange="sdr""#));
+    }
+
+    #[test]
+    fn nothing_known_adds_nothing_and_a_bad_id_is_not_relayed() {
+        let mut item = movie();
+        item.streams = StreamInfo::default();
+        item.imdb_id = Some("tt<script>".into());
+        let xml = didl(item);
+        for absent in ["dc:language>", "uniqueidentifier", " rms:", "nrAudioChannels"] {
+            assert!(!xml.contains(absent), "{absent} in {xml}");
+        }
+    }
 }

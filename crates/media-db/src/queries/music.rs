@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, Row};
 use rusqlite::OptionalExtension;
 
 use crate::models::{BrowseItem, MediaKind, TechInfo};
-use crate::queries::{ensure_genre, files};
+use crate::queries::{ensure_genre, files, stream_columns, streams_from_row};
 
 #[derive(Debug, Clone, Default)]
 pub struct TrackMeta {
@@ -59,14 +59,14 @@ pub fn finalize_track(
     Ok(())
 }
 
-const TRACK_SELECT: &str = "
+const TRACK_SELECT: &str = concat!("
     SELECT f.id, f.mime, f.size, f.duration_ms,
            mu.title, mu.artist, mu.album, mu.track_no, mu.year,
            (SELECT group_concat(g.name, ', ') FROM track_genres tg
              JOIN genres g ON g.id = tg.genre_id WHERE tg.file_id = f.id),
-           f.art IS NOT NULL
+           f.art IS NOT NULL, ", stream_columns!(), "
     FROM music_tracks mu JOIN files f ON f.id = mu.file_id
-    WHERE f.status = 'ready'";
+    WHERE f.status = 'ready'");
 
 fn track_from_row(row: &Row) -> rusqlite::Result<BrowseItem> {
     let mut item = BrowseItem::new(
@@ -83,6 +83,7 @@ fn track_from_row(row: &Row) -> rusqlite::Result<BrowseItem> {
     item.year = row.get(8)?;
     item.genre = row.get(9)?;
     item.has_art = row.get(10)?;
+    item.streams = streams_from_row(row, 11)?;
     Ok(item)
 }
 

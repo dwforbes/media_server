@@ -1,6 +1,6 @@
 /// Schema version stored in SQLite's `user_version` pragma. Bump when adding
 /// a migration below; the server refuses to open a mismatched database.
-pub const SCHEMA_VERSION: i32 = 17;
+pub const SCHEMA_VERSION: i32 = 18;
 
 /// Migrations indexed by target version: MIGRATIONS[0] takes 0 -> 1, etc.
 pub const MIGRATIONS: &[&str] = &[
@@ -235,5 +235,17 @@ pub const MIGRATIONS: &[&str] = &[
     ALTER TABLE tv_episodes ADD COLUMN aired TEXT;
     ALTER TABLE tv_series ADD COLUMN premiered TEXT;
     UPDATE files SET nfo_mtime = -1 WHERE kind = 'tv';
+    "#,
+    // 17 -> 18: what a client needs to choose how to play a file without
+    // opening it: the picture's bits per component, its dynamic range
+    // ('sdr', 'hdr10', 'hlg', 'dolby-vision' or 'dolby-vision,hdr10', the
+    // latter naming the fallback too), and the audio tracks' languages
+    // ('en,fr', in track order). The nfo-stale poke re-probes every video
+    // on the next reconcile without taking it out of 'ready'.
+    r#"
+    ALTER TABLE files ADD COLUMN video_bit_depth INTEGER;
+    ALTER TABLE files ADD COLUMN dynamic_range TEXT;
+    ALTER TABLE files ADD COLUMN audio_languages TEXT;
+    UPDATE files SET nfo_mtime = -1 WHERE kind IN ('movies','tv');
     "#,
 ];

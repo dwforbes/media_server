@@ -464,7 +464,7 @@ fn csp() -> &'static str {
 /// An IMDb title id fit to print and link: "tt" plus 7–9 digits and
 /// nothing else. Sidecar .nfo files are writable by anything that can
 /// reach the share, so the id is validated where it is rendered.
-fn imdb_title_id(id: &str) -> Option<&str> {
+pub(crate) fn imdb_title_id(id: &str) -> Option<&str> {
     let digits = id.strip_prefix("tt")?;
     ((7..=9).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())).then_some(id)
 }

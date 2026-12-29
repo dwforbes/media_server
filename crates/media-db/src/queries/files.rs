@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::models::{BrowseItem, FileRow, MediaKind, Root, ServableFile, TechInfo};
+use crate::queries::{stream_columns, streams_from_row};
 
 // ---------------------------------------------------------------- roots
 
@@ -297,7 +298,8 @@ pub fn update_tech(conn: &Connection, id: i64, tech: &TechInfo) -> Result<()> {
         "UPDATE files SET container = ?2, duration_ms = ?3, width = ?4, height = ?5,
                           video_codec = ?6, audio_codec = ?7, audio_profile = ?8,
                           audio_bitrate = ?9, audio_sample_rate = ?10, audio_bit_depth = ?11,
-                          audio_channels = ?12, frame_rate = ?13, updated_at = unixepoch()
+                          audio_channels = ?12, frame_rate = ?13, video_bit_depth = ?14,
+                          dynamic_range = ?15, audio_languages = ?16, updated_at = unixepoch()
          WHERE id = ?1",
         params![
             id,
@@ -312,7 +314,10 @@ pub fn update_tech(conn: &Connection, id: i64, tech: &TechInfo) -> Result<()> {
             tech.audio_sample_rate,
             tech.audio_bit_depth,
             tech.audio_channels,
-            tech.frame_rate
+            tech.frame_rate,
+            tech.video_bit_depth,
+            tech.dynamic_range,
+            tech.audio_languages
         ],
     )?;
     Ok(())
@@ -585,18 +590,19 @@ pub fn art_source(conn: &Connection, file_id: i64) -> Result<Option<ArtSource>> 
 
 /// Shared SELECT + mapper used by the folder view: any ready file with its
 /// kind-specific attributes left-joined in.
-const ITEM_SELECT: &str = "
+const ITEM_SELECT: &str = concat!("
     SELECT f.id, f.kind, f.mime, f.size, f.duration_ms, f.width, f.height, f.rel_path,
            f.art IS NOT NULL,
            m.title, m.year,
            t.series, t.season, t.episode, t.title,
            mu.title, mu.artist, mu.album, mu.track_no, mu.year,
-           m.rating, t.rating, f.updated_at
+           m.rating, t.rating, f.updated_at, COALESCE(m.imdb_id, t.imdb_id),
+           ", stream_columns!(), "
     FROM files f
     LEFT JOIN movies m        ON m.file_id  = f.id
     LEFT JOIN tv_episodes t   ON t.file_id  = f.id
     LEFT JOIN music_tracks mu ON mu.file_id = f.id
-    WHERE f.status = 'ready'";
+    WHERE f.status = 'ready'");
 
 fn item_from_row(row: &Row) -> rusqlite::Result<BrowseItem> {
     let kind = MediaKind::parse(&row.get::<_, String>(1)?).unwrap_or(MediaKind::Movies);
@@ -629,6 +635,8 @@ fn item_from_row(row: &Row) -> rusqlite::Result<BrowseItem> {
     item.track_no = row.get(18)?;
     item.rating = row.get::<_, Option<f64>>(20)?.or(row.get(21)?);
     item.art_version = row.get(22)?;
+    item.imdb_id = row.get(23)?;
+    item.streams = streams_from_row(row, 24)?;
     Ok(item)
 }
 

@@ -117,6 +117,27 @@ pub struct TechInfo {
     /// Bits per sample; lossless/PCM formats only.
     pub audio_bit_depth: Option<i64>,
     pub audio_channels: Option<i64>,
+    /// Bits per component of the video stream (8, 10, 12).
+    pub video_bit_depth: Option<i64>,
+    /// "sdr", "hdr10", "hlg", "dolby-vision", or "dolby-vision," plus the
+    /// format its base layer falls back to.
+    pub dynamic_range: Option<String>,
+    /// Audio track languages as BCP 47 tags, in track order: "en,fr".
+    pub audio_languages: Option<String>,
+}
+
+/// The stream attributes a client is told about, so it can judge a file
+/// without opening it. Audio figures describe the first audio track.
+#[derive(Debug, Clone, Default)]
+pub struct StreamInfo {
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub audio_channels: Option<i64>,
+    pub audio_sample_rate: Option<i64>,
+    pub audio_bit_depth: Option<i64>,
+    pub video_bit_depth: Option<i64>,
+    pub dynamic_range: Option<String>,
+    pub audio_languages: Option<String>,
 }
 
 /// One playable file of an item. An item usually has exactly one; a movie
@@ -129,6 +150,7 @@ pub struct Rendition {
     pub duration_ms: Option<i64>,
     pub width: Option<i64>,
     pub height: Option<i64>,
+    pub streams: StreamInfo,
 }
 
 impl Rendition {
@@ -150,6 +172,7 @@ pub struct BrowseItem {
     pub duration_ms: Option<i64>,
     pub width: Option<i64>,
     pub height: Option<i64>,
+    pub streams: StreamInfo,
     /// Additional lower-quality copies of the same item, best-first.
     pub renditions: Vec<Rendition>,
     /// The item has artwork servable at /art/{art_file_id or file_id}.
@@ -165,6 +188,8 @@ pub struct BrowseItem {
     // movies
     pub director: Option<String>,
     pub rating: Option<f64>,
+    /// movies / tv (the episode's own id), as the sidecar gave it.
+    pub imdb_id: Option<String>,
     // music
     pub artist: Option<String>,
     pub album: Option<String>,
@@ -186,6 +211,7 @@ impl BrowseItem {
             duration_ms: None,
             width: None,
             height: None,
+            streams: StreamInfo::default(),
             renditions: Vec::new(),
             has_art: false,
             art_version: None,
@@ -194,6 +220,7 @@ impl BrowseItem {
             genre: None,
             director: None,
             rating: None,
+            imdb_id: None,
             artist: None,
             album: None,
             track_no: None,
@@ -213,6 +240,7 @@ impl BrowseItem {
             duration_ms: self.duration_ms,
             width: self.width,
             height: self.height,
+            streams: self.streams.clone(),
         }
     }
 
@@ -223,6 +251,7 @@ impl BrowseItem {
         self.duration_ms = r.duration_ms;
         self.width = r.width;
         self.height = r.height;
+        self.streams = r.streams;
     }
 }
 

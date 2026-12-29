@@ -9,9 +9,33 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, Row};
 
-use crate::models::BrowseItem;
+use crate::models::{BrowseItem, StreamInfo};
+
+/// The files columns behind StreamInfo, for the end of an item SELECT;
+/// `streams_from_row` reads them back from the index of the first. A macro
+/// because concat! takes only literals, and the SELECTs are constants.
+macro_rules! stream_columns {
+    () => {
+        "f.video_codec, f.audio_codec, f.audio_channels, f.audio_sample_rate,
+           f.audio_bit_depth, f.video_bit_depth, f.dynamic_range, f.audio_languages"
+    };
+}
+pub(crate) use stream_columns;
+
+pub(crate) fn streams_from_row(row: &Row, first: usize) -> rusqlite::Result<StreamInfo> {
+    Ok(StreamInfo {
+        video_codec: row.get(first)?,
+        audio_codec: row.get(first + 1)?,
+        audio_channels: row.get(first + 2)?,
+        audio_sample_rate: row.get(first + 3)?,
+        audio_bit_depth: row.get(first + 4)?,
+        video_bit_depth: row.get(first + 5)?,
+        dynamic_range: row.get(first + 6)?,
+        audio_languages: row.get(first + 7)?,
+    })
+}
 
 /// Collapse items sharing a key ("the same movie in several qualities")
 /// into one item whose primary is the best rendition and whose extras are
@@ -33,6 +57,9 @@ pub fn merge_renditions<K: Eq + Hash>(
         if !kept.has_art && item.has_art {
             kept.has_art = true;
             kept.art_file_id = Some(item.art_file_id.unwrap_or(item.file_id));
+        }
+        if kept.imdb_id.is_none() {
+            kept.imdb_id = item.imdb_id.clone();
         }
         if incoming.quality() > kept.primary_rendition().quality() {
             let old_primary = kept.primary_rendition();

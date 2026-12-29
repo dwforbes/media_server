@@ -2,7 +2,7 @@ use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::models::{BrowseItem, MediaKind, TechInfo};
-use crate::queries::{files, merge_renditions};
+use crate::queries::{files, merge_renditions, stream_columns, streams_from_row};
 
 /// Write a fully-extracted episode in one transaction and mark it ready.
 pub fn finalize_episode(
@@ -34,11 +34,12 @@ pub fn finalize_episode(
     Ok(())
 }
 
-const EPISODE_SELECT: &str = "
+const EPISODE_SELECT: &str = concat!("
     SELECT f.id, f.mime, f.size, f.duration_ms, f.width, f.height,
-           t.series, t.season, t.episode, t.title, f.art IS NOT NULL, t.rating
+           t.series, t.season, t.episode, t.title, f.art IS NOT NULL, t.rating,
+           t.imdb_id, ", stream_columns!(), "
     FROM tv_episodes t JOIN files f ON f.id = t.file_id
-    WHERE f.status = 'ready'";
+    WHERE f.status = 'ready'");
 
 fn episode_from_row(row: &Row) -> rusqlite::Result<BrowseItem> {
     let mut item = BrowseItem::new(
@@ -56,6 +57,8 @@ fn episode_from_row(row: &Row) -> rusqlite::Result<BrowseItem> {
     item.episode = row.get(8)?;
     item.has_art = row.get(10)?;
     item.rating = row.get(11)?;
+    item.imdb_id = row.get(12)?;
+    item.streams = streams_from_row(row, 13)?;
     Ok(item)
 }
 

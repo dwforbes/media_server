@@ -53,6 +53,8 @@ pub enum Entry {
         class: &'static str,
         /// A file id whose /art/{id} image decorates this container.
         art_item: Option<i64>,
+        /// The IMDb id of what the container stands for (a series).
+        imdb_id: Option<String>,
     },
     Item {
         id: String,
@@ -77,6 +79,7 @@ fn container_class(
         title: title.into(),
         class,
         art_item: None,
+        imdb_id: None,
     }
 }
 
@@ -85,6 +88,22 @@ fn with_art(mut entry: Entry, art: Option<i64>) -> Entry {
         *art_item = art;
     }
     entry
+}
+
+/// A series container, wearing its tvshow.nfo's IMDb id.
+fn series_container(
+    conn: &Connection,
+    series: &str,
+    parent: &ObjectId,
+    year: Option<i64>,
+    art: Option<i64>,
+) -> Result<Entry> {
+    let title = series_title(series, year);
+    let mut entry = with_art(container(&ObjectId::TvSeries(series.to_string()), parent, title), art);
+    if let Entry::Container { imdb_id, .. } = &mut entry {
+        *imdb_id = tv::series_info(conn, series)?.and_then(|meta| meta.imdb_id);
+    }
+    Ok(entry)
 }
 
 fn item(parent: &ObjectId, item: BrowseItem) -> Entry {
@@ -299,10 +318,7 @@ pub fn browse_children(
                 container(&TvFolders, oid, "Folders"),
             ];
             for (series, art, year) in tv::series_list(conn)? {
-                out.push(with_art(
-                    container(&TvSeries(series.clone()), oid, series_title(&series, year)),
-                    art,
-                ));
+                out.push(series_container(conn, &series, oid, year, art)?);
             }
             out
         }
@@ -459,10 +475,9 @@ pub fn browse_metadata(conn: &Connection, oid: &ObjectId) -> Result<Entry> {
         }
         MusicFolders => container(oid, &Music, "Folders"),
         Tv => container(oid, &Root, "TV Shows"),
-        TvSeries(s) => with_art(
-            container(oid, &Tv, series_title(s, tv::series_year(conn, s)?)),
-            tv::series_art(conn, s)?,
-        ),
+        TvSeries(s) => {
+            series_container(conn, s, &Tv, tv::series_year(conn, s)?, tv::series_art(conn, s)?)?
+        }
         TvSeason { series, season } => with_art(
             container(
                 oid,
