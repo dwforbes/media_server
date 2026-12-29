@@ -71,9 +71,10 @@ embedded tags (ID3/Vorbis/FLAC/MP4 via lofty), and Kodi-style `.nfo` sidecars
 (`<movie><title><year><genre><director>`, `<episodedetails>`), which override
 name-parsed values.
 
-**Search** is available from every browse page and scoped to the container you are
+**Search** is in the bar across the top of every page and scoped to the container you are
 in *and everything below it* — search within a genre, a series, a decade, or from the
-top for the whole library. Terms are matched case-insensitively (all terms must
+home page for the whole library; the box says which, and the results of a narrower search
+link to the same words over everything. Terms are matched case-insensitively (all terms must
 match) against title, series, artist, album, genre, director, and year, and results
 can be taken as a playlist. The same engine backs UPnP **ContentDirectory Search**,
 so capable clients (BubbleUPnP, many TVs) can search the server directly:
@@ -348,9 +349,9 @@ find /mnt/media -type f \( -iname "*.mp4" -o -iname "*.mkv" \) -print0 \
 The running scanner re-extracts touched files automatically (a harmless no-op).
 
 The detail and player pages name what you are watching — an episode shows
-"Series — Season N, Episode M" under its title, with the series and season linked to
+"Series — Season N, Episode M" beside its title, with the series and season linked to
 their browse pages, a track shows artist and album linked likewise (so anything found
-via search is one click from its siblings), and the detail page ends with
+via search is one click from its siblings), and the detail page carries
 "« Prior episode" / "Next episode »" links (songs likewise) that step through the
 whole series (or album) in order, the last episode of a season continuing into the
 next season that exists — and
@@ -531,24 +532,37 @@ replaces files; one file by hand: `media-enrich --timing-path "/mnt/media/Movies
 Film.mp4"` (a file or a folder), with `--dry-run` to list what would change. H.264
 files with the same defect are rare and not handled.
 
-### Cover strip and art caching
+### The web pages, and art caching
 
-A browse page that lists movies — a franchise, a genre, a year, a director, All Movies —
-and a search results page with movies among its hits end with their covers under the
-listing, wrapping into as many rows as the column
-needs: the same order and the same links, sized alike, and a movie without a poster
-keeps its place as an outlined card carrying its name. Images load lazily, so a long
-list costs nothing until scrolled to. Resting the pointer on a cover or on a row of the listing
-(or tabbing to either) opens the same details card the player's "details" link shows — poster, title, plot,
-IMDb rating and link, genre, director, duration, resolution, codec, size — fetched from
-`/card/{id}` the first time and kept; it opens leftward near the right edge and upward
-near the bottom of the viewport, and the grid keeps a band of space beneath it, so
-hovering never lengthens the page (which would summon a scrollbar and shift the page
-under the pointer). On a touch
-screen, where there is no hover, a tap on a cover opens its card (as a sheet along the
-bottom of a narrow screen), a tap anywhere else closes it, and a second tap on the same
-cover — or a tap on the open card, which ends in an "Open ›" link, since on a phone the
-sheet lies over the bottom row — goes to the media.
+The pages are server-rendered from the same tree UPnP clients browse, at the same ids
+(`/browse/mv:genre:7`), but show it as a browser can: a bar with a tab per kind of library
+(Films, Series, Music), search and who is watching; dark or light as the system is.
+
+- **Home**: a recent film the viewer hasn't seen across the top (the best rated of the
+  newest dozen), then rows that scroll sideways — Continue watching, recently added films,
+  new episodes (a tile per series), series, top rated, 4K. Without a profile the picker
+  comes first.
+- **Films** (`/browse/mv`) is every film as a wall of posters, with pills for recently
+  added, 4K, each genre and, with a profile, "Not seen" — which adds `?unseen=1` and stays
+  on while moving between the pills. Year, decade, director, franchise, rating and folders
+  are beside the heading. Any other list of films (a year, a director, search results) is a
+  wall too; a film without a poster keeps its place with its name. Folder views list files
+  a line each, as they are on disk.
+- **Series** is posters again, and a series or season opens on a banner with its plot and a
+  Play button that knows where the viewer is ("Resume S02E03", or the next unseen one).
+  Episodes are rows; the season × episode ratings grid is at the foot of the series.
+- **A film or episode** opens on a banner — rating, year, running time, genres, director,
+  plot, Play, Seen, the direct stream, IMDb — with the rest of a film's franchise below.
+  What the file is (codecs, bitrates, captions, path) is folded under "File details".
+
+Images load lazily, so a long wall costs nothing until scrolled to. Resting the pointer on
+a poster or a row for half a second (or tabbing to it) opens a details card beside it —
+plot, IMDb rating, genre, director, duration, resolution, codec, size — fetched from
+`/card/{id}` the first time and kept. It floats over the page, always inside the window,
+and goes when the page scrolls. Touch screens have no hover: a tap opens the item.
+
+The stylesheet is `crates/media-server/src/ui.css`, compiled in and inlined into every
+page; the shared parts are in `ui.rs`, the browsing pages in `browse.rs`.
 
 Art is served to be cached: every `/art/{id}` response carries an `ETag` and
 `Last-Modified` from the art file, a day of `max-age` (a week of
@@ -693,10 +707,10 @@ own video fullscreen, which nothing can overlay.
 The web pages keep track, per viewer, of what has been watched and where each
 program was left — so "which Curb episode was I on?" is answered by the home
 page. This is a household server, so a profile is just a name: the home page
-(and `/profiles`) shows a tile per profile, Disney-style, plus an "add" tile;
+(and `/profiles`) shows a face per profile, Disney-style, plus an "add" one;
 choosing one sets a year-long cookie on that browser and nothing else — no
-password, no email. Every page carries a small "👤 Name" chip linking back to
-the picker to switch, and the picker's "Remove a profile…" mode deletes one
+password, no email. The bar on every page ends with the viewer's initials, linking
+back to the picker to switch, and the picker's "Remove a profile…" mode deletes one
 along with its history, after a confirmation page that asks for the word "remove"
 to be typed.
 
@@ -707,24 +721,24 @@ while playback runs (so a browser killed outright loses at most a minute), and
 **that it finished** when a program plays to its end. Leaving inside the last 5%
 of the running time counts as finishing too. With that, per profile:
 
-- **Continue watching**: a gallery of covers on every container page, between
-  the header and the listing — programs left part-way, and for a series whose latest activity was a
+- **Continue watching**: a row of posters on the home page and above every listing —
+  programs left part-way, with how far in along the poster's foot, and for a series whose latest activity was a
   finished episode, the episode after it ("up next"), latest activity first, each
   captioned with where it stands and linking straight into the player. It is
   narrowed to what lies under the page: Recently Added lists only items that are
-  recently added, By Franchise only films in some franchise, a season only its
-  episodes; the home page has everything. Each page shows at most
-  `continue_count` entries (12 by default), the most recent under that page. The
-  section folds away at a click on its heading — it can be a lot of scrolling on a
-  phone — and the browser remembers the choice. The × on a cover (or a right click /
+  recently added, By Franchise only films in some franchise; the home page has
+  everything. A series or season page has its Play button instead. Each page shows at
+  most `continue_count` entries (12 by default), the most recent under that page. The
+  section folds away at a click on its heading, and the browser remembers the choice.
+  The × on a poster (or a right click /
   long press on it) removes the entry, after a confirmation, and forgets the
   position with it, so the program starts over when played again.
 - **Resume**: opening a program the profile left part-way seeks to that spot
   (with the existing "start from the beginning" note); a `#123s` fragment in the
   URL still wins.
-- **Seen ticks**: every episode and movie row in a listing (season pages,
-  genre pages, search results) leads with a checkbox, and the detail page has a
-  "Seen" line — tick or untick by hand; a note beside the title reads
+- **Seen ticks**: every episode row leads with a checkbox, a film's poster has one in
+  its corner (on hover until ticked), and the detail page has a "Seen" button — tick or
+  untick by hand; a note beside the title reads
   "12:34 left · yesterday" or "watched 3 days ago"; a tick asks before it takes, and
   a × beside a "left" note (on hover) forgets that position — a spot check of a
   new file is not a viewing — which also takes it out of Continue watching.

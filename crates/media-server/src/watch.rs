@@ -15,8 +15,10 @@ use media_db::BrowseItem;
 use rusqlite::Connection;
 
 use crate::didl::xml_escape;
-use crate::http::{page_head, AppState, PAGE_CLOSE};
+use crate::http::AppState;
+use crate::objectid::ObjectId;
 use crate::profiles::{self, Profile, WatchRow};
+use crate::ui::{self, page_head, PAGE_CLOSE};
 
 pub type States = HashMap<String, WatchRow>;
 
@@ -48,20 +50,23 @@ pub fn states_for<'a>(
     })
 }
 
-/// The corner chip on every page: who is watching, linking to the
-/// picker to switch.
+/// Who is watching, at the end of the bar on every page: their initials
+/// in their colour, linking to the picker to switch.
 pub fn chip_html(profile: Option<&Profile>) -> String {
     match profile {
         Some(p) => format!(
-            "<p class=\"who\"><a href=\"/profiles\" title=\"Switch profile\">👤 {}</a></p>",
-            xml_escape(&p.name)
+            "<a class=\"me known\" href=\"/profiles\" style=\"background:{}\" title=\"Watching as {name} — switch profile\" \
+             aria-label=\"Watching as {name} — switch profile\">{}</a>",
+            tile_colour(&p.name),
+            xml_escape(&initials(&p.name)),
+            name = xml_escape(&p.name)
         ),
-        None => "<p class=\"who\"><a href=\"/profiles\">👤 Who's watching?</a></p>".to_string(),
+        None => "<a class=\"me\" href=\"/profiles\">Who's watching?</a>".to_string(),
     }
 }
 
 /// "12:34" / "1:02:03".
-fn clock(ms: i64) -> String {
+pub fn clock(ms: i64) -> String {
     let secs = ms / 1000;
     if secs >= 3600 {
         format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
@@ -115,7 +120,7 @@ pub fn row_marks(item: &BrowseItem, states: Option<&States>) -> (String, String)
     (tick, note_html(row, item.file_id))
 }
 
-/// The seen line on a detail page.
+/// The seen tick and note among a detail page's buttons.
 pub fn detail_marks(detail: &files::ItemDetail, state: &AppState, profile: Option<&Profile>) -> String {
     let (Some(profile), Some(key)) = (profile, profiles::detail_key(detail)) else {
         return String::new();
@@ -123,7 +128,7 @@ pub fn detail_marks(detail: &files::ItemDetail, state: &AppState, profile: Optio
     let row = profiles::one(&store(state), profile.id, &key).ok().flatten();
     let checked = if row.as_ref().is_some_and(|r| r.watched) { " checked" } else { "" };
     format!(
-        "<p class=\"controls\" data-watch><label><input type=\"checkbox\" data-seen=\"{}\"{checked}> Seen</label>{}</p>",
+        "<span class=\"marks\" data-watch><label class=\"btn\"><input type=\"checkbox\" data-seen=\"{}\"{checked}> Seen</label>{}</span>",
         detail.file_id,
         note_html(row.as_ref(), detail.file_id)
     )
@@ -156,6 +161,19 @@ fn up_next(episodes: &[BrowseItem], rows: &States) -> Option<(BrowseItem, Option
         .map(|(_, e)| ((*e).clone(), None))
 }
 
+/// The episode a series (or season) page's Play button starts: where the
+/// profile is in it, else the first. With it, the row of one left
+/// part-way.
+pub fn pick_up(
+    state: &AppState,
+    profile: Option<&Profile>,
+    episodes: &[BrowseItem],
+) -> Option<(BrowseItem, Option<WatchRow>)> {
+    profile
+        .and_then(|p| up_next(episodes, &states_for(state, p, episodes.iter())))
+        .or_else(|| episodes.first().map(|e| (e.clone(), None)))
+}
+
 /// One entry of the continue-watching gallery.
 struct Continue {
     item: BrowseItem,
@@ -175,7 +193,7 @@ pub fn continue_html(
     state: &AppState,
     catalog: &Connection,
     profile: &Profile,
-    scope: &crate::objectid::ObjectId,
+    scope: &ObjectId,
     recent_count: usize,
     show: usize,
 ) -> String {
@@ -183,7 +201,7 @@ pub fn continue_html(
     // renditions', since an entry may name any copy. The root is
     // everything.
     let in_scope: Option<std::collections::HashSet<i64>> = match scope {
-        crate::objectid::ObjectId::Root => None,
+        ObjectId::Root => None,
         _ => {
             let mut seen = std::collections::HashSet::new();
             let mut all = Vec::new();
@@ -247,11 +265,11 @@ pub fn continue_html(
     // section's size.
     let mut html = format!(
         "<details id=\"continue\" class=\"cont\" open><summary><h2>Continue watching</h2> \
-         <span class=\"n\">({})</span></summary><div class=\"covers cont\">",
+         <span class=\"n\">({})</span></summary><div class=\"strip\">",
         entries.len()
     );
     for entry in &entries {
-        html.push_str(&continue_cover_html(entry));
+        html.push_str(&continue_tile(entry));
     }
     html.push_str("</div></details>");
     html.push_str(CONTINUE_SCRIPT);
@@ -274,53 +292,22 @@ pub const CONTINUE_SCRIPT: &str = r#"<script>
 })();
 </script>"#;
 
-/// A cover in the gallery: the poster (or an outlined placeholder)
-/// linking straight into the player, a caption with the program and
-/// where it stands, a remove button, and the details card the cards
-/// script fills on hover.
-fn continue_cover_html(entry: &Continue) -> String {
+/// A gallery entry's tile, captioned with the episode and where it stands.
+fn continue_tile(entry: &Continue) -> String {
     let item = &entry.item;
-    let (line1, line2) = match (item.kind, item.season, item.episode) {
-        (media_db::MediaKind::Tv, Some(season), Some(episode)) => (
-            item.series.clone().unwrap_or_else(|| item.title.clone()),
-            format!("S{season:02}E{episode:02}"),
-        ),
-        (media_db::MediaKind::Tv, _, _) => (item.series.clone().unwrap_or_default(), item.title.clone()),
-        _ => (
-            match item.year {
-                Some(year) => format!("{} ({year})", item.title),
-                None => item.title.clone(),
-            },
-            String::new(),
-        ),
+    let (name, episode) = match (item.kind, item.season, item.episode) {
+        (media_db::MediaKind::Tv, Some(season), Some(episode)) => {
+            let code = format!("S{season:02}E{episode:02}");
+            (format!("{} {code}", item.series.as_deref().unwrap_or(&item.title)), code)
+        }
+        (media_db::MediaKind::Tv, _, _) => {
+            (format!("{} {}", item.series.as_deref().unwrap_or_default(), item.title), item.title.clone())
+        }
+        _ => (item.title.clone(), String::new()),
     };
-    let standing = match &entry.row {
-        Some(row) => note(row),
-        None => "up next".to_string(),
-    };
-    let caption = [line1.as_str(), line2.as_str(), standing.as_str()]
-        .iter()
-        .filter(|s| !s.is_empty())
-        .map(|s| xml_escape(s))
-        .collect::<Vec<_>>()
-        .join("<br>");
-    let name = xml_escape(&if line2.is_empty() { line1.clone() } else { format!("{line1} {line2}") });
-    let link = if item.has_art {
-        format!(
-            "<a href=\"/play/{}\"><img src=\"{}\" alt=\"{name}\" loading=\"lazy\"></a>",
-            item.file_id,
-            crate::http::art_url(item)
-        )
-    } else {
-        format!("<a class=\"noart\" href=\"/play/{}\"><span>{name}</span></a>", item.file_id)
-    };
-    format!(
-        "<span class=\"cover cw\" data-card=\"{id}\" data-dismiss=\"{id}\" data-name=\"{name}\">{link}\
-         <button type=\"button\" class=\"dismiss\" title=\"Remove from Continue watching\" \
-          aria-label=\"Remove {name} from Continue watching\">×</button>\
-         <span class=\"cap\">{caption}</span><span class=\"card\"></span></span>",
-        id = item.file_id
-    )
+    let standing = entry.row.as_ref().map(note).unwrap_or_else(|| "up next".to_string());
+    let caption = if episode.is_empty() { standing } else { format!("{episode} · {standing}") };
+    ui::continue_tile(item, &name, &caption, entry.row.as_ref())
 }
 
 const PALETTE: [&str; 8] = [
@@ -344,29 +331,17 @@ fn initials(name: &str) -> String {
 pub fn home_picker_html(state: &AppState) -> String {
     let list = profiles::list(&store(state)).unwrap_or_default();
     format!(
-        "<h2 style=\"font-size:1.1em;margin:1em 0 0\">Who's watching?</h2>{}",
+        "<section><h2>Who's watching?</h2>{}</section>",
         picker_html(&list, None, false, state.max_profiles)
     )
 }
 
-pub const PROFILES_STYLE: &str = "<style>\
-div.tiles{display:flex;flex-wrap:wrap;gap:1.4em 1.8em;margin:1.2em 0}\
-div.tiles form{display:flex;flex-direction:column;align-items:center;gap:.5em;width:8.5rem;text-align:center;overflow-wrap:anywhere}\
-button.tile{width:8.5rem;height:8.5rem;flex:none;padding:0;border-radius:50%;border:3px solid transparent;color:#fff;font-size:1.4em;font-weight:bold;cursor:pointer}\
-button.tile:hover,button.tile:focus{border-color:#0645ad}\
-button.tile.current{border-color:#333}\
-button.tile.add{background:#eee;color:#555;font-size:2.2em;font-weight:normal;border-style:dashed;border-color:#aaa}\
-div.tiles input{width:100%;box-sizing:border-box;text-align:center}\
-button.x{font-size:.75em;color:#c00;background:none;border:1px solid #c00;border-radius:3px;cursor:pointer}\
-p.err{color:#c00}\
-</style>";
-
 /// The tiles: one per profile (a click chooses it), plus "add". With
 /// `manage`, each tile carries a remove button as well.
 pub fn picker_html(profiles: &[Profile], current: Option<i64>, manage: bool, max: usize) -> String {
-    let mut html = String::from("<div class=\"tiles\">");
+    let mut html = String::from("<div class=\"people\">");
     for p in profiles {
-        let cls = if current == Some(p.id) { "tile current" } else { "tile" };
+        let cls = if current == Some(p.id) { "face current" } else { "face" };
         html.push_str(&format!(
             "<form method=\"post\" action=\"/profiles/select\"><input type=\"hidden\" name=\"id\" value=\"{id}\">\
              <button class=\"{cls}\" style=\"background:{colour}\" title=\"Watch as {name}\">{ini}</button>\
@@ -377,7 +352,7 @@ pub fn picker_html(profiles: &[Profile], current: Option<i64>, manage: bool, max
             name = xml_escape(&p.name),
             remove = if manage {
                 format!(
-                    "<button class=\"x\" formaction=\"/profiles/delete\">Remove {}…</button>",
+                    "<button class=\"plain danger\" formaction=\"/profiles/delete\">Remove {}…</button>",
                     xml_escape(&p.name)
                 )
             } else {
@@ -388,15 +363,15 @@ pub fn picker_html(profiles: &[Profile], current: Option<i64>, manage: bool, max
     if profiles.len() < max {
         html.push_str(
             "<form method=\"post\" action=\"/profiles/add\">\
-             <button class=\"tile add\" title=\"Add a profile\">+</button>\
-             <input name=\"name\" maxlength=\"40\" placeholder=\"New name\" required aria-label=\"New profile name\">\
+             <button class=\"face add\" title=\"Add a profile\">+</button>\
+             <input class=\"field\" name=\"name\" maxlength=\"40\" placeholder=\"New name\" required aria-label=\"New profile name\">\
              </form>",
         );
     }
     html.push_str("</div>");
     if profiles.len() >= max {
         html.push_str(&format!(
-            "<p class=\"wnote\" style=\"margin-left:0\">Profile limit reached ({max}); remove one to add another.</p>"
+            "<p class=\"quiet\">Profile limit reached ({max}); remove one to add another.</p>"
         ));
     }
     html
@@ -408,8 +383,15 @@ pub struct PickerQuery {
     manage: Option<String>,
 }
 
-fn picker_page(state: &AppState, headers: &HeaderMap, manage: bool, error: Option<&str>) -> Response {
+/// The bar for the pages here, which sit under no tab.
+async fn bar(state: &AppState, profile: Option<&Profile>) -> String {
+    let conn = state.db.lock().await;
+    ui::bar(&conn, ui::Tab::None, (&ObjectId::Root, "", ""), profile)
+}
+
+async fn picker_page(state: &AppState, headers: &HeaderMap, manage: bool, error: Option<&str>) -> Response {
     let current = current(state, headers);
+    let bar = bar(state, current.as_ref()).await;
     let list = profiles::list(&store(state)).unwrap_or_default();
     let error = error
         .map(|e| format!("<p class=\"err\">{}</p>", xml_escape(e)))
@@ -425,22 +407,22 @@ fn picker_page(state: &AppState, headers: &HeaderMap, manage: bool, error: Optio
     } else if list.is_empty() {
         String::new()
     } else {
-        "<p><a href=\"/profiles?manage=1\" style=\"color:#666\">Remove a profile…</a></p>".to_string()
+        "<p><a href=\"/profiles?manage=1\">Remove a profile…</a></p>".to_string()
     };
     let signed_in = current
         .as_ref()
         .map(|p| {
             format!(
-                "<form method=\"post\" action=\"/profiles/leave\" style=\"margin-top:1.5em;color:#666\">\
-                 Watching as <strong>{}</strong>. <button>Forget on this browser</button></form>",
+                "<form method=\"post\" action=\"/profiles/leave\" class=\"quiet\">\
+                 Watching as <strong>{}</strong>. <button class=\"plain\">Forget on this browser</button></form>",
                 xml_escape(&p.name)
             )
         })
         .unwrap_or_default();
-    let head = page_head("Who's watching?", PROFILES_STYLE);
+    let head = page_head("Who's watching?", "");
     let html = format!(
-        "{head}<body><p><a href=\"/\" class=\"home\" title=\"Home\" aria-label=\"Home\">⌂</a></p>\
-         <h1>Who's watching?</h1>{intro}{error}{}{manage_link}{signed_in}{PAGE_CLOSE}",
+        "{head}<body>{bar}<main>\
+         <h1>Who's watching?</h1>{intro}{error}{}{manage_link}{signed_in}</main>{PAGE_CLOSE}",
         picker_html(&list, current.as_ref().map(|p| p.id), manage, state.max_profiles)
     );
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
@@ -451,7 +433,7 @@ pub async fn profiles_page(
     headers: HeaderMap,
     Query(q): Query<PickerQuery>,
 ) -> Response {
-    picker_page(&state, &headers, q.manage.is_some(), None)
+    picker_page(&state, &headers, q.manage.is_some(), None).await
 }
 
 #[derive(serde::Deserialize)]
@@ -465,25 +447,25 @@ pub struct IdForm {
 /// The word the confirmation page asks for.
 const REMOVE_WORD: &str = "remove";
 
-fn remove_page(p: &Profile, wrong_word: bool) -> Response {
-    let head = page_head("Remove profile?", PROFILES_STYLE);
+fn remove_page(bar: &str, p: &Profile, wrong_word: bool) -> Response {
+    let head = page_head("Remove profile?", "");
     let note = if wrong_word {
         format!("<p class=\"err\">Type <strong>{REMOVE_WORD}</strong> to confirm.</p>")
     } else {
         String::new()
     };
     let html = format!(
-        "{head}<body><p><a href=\"/profiles\">← Back</a></p>\
+        "{head}<body>{bar}<main><p class=\"crumb\"><a href=\"/profiles\">← Back</a></p>\
          <h1>Remove {name}?</h1>\
          <p>Everything this profile has watched — seen ticks, where each program \
          was left — goes with it. This cannot be undone.</p>{note}\
          <form method=\"post\" action=\"/profiles/delete\" id=\"remove\">\
          <input type=\"hidden\" name=\"id\" value=\"{id}\">\
          <p><label>Type <strong>{REMOVE_WORD}</strong> to confirm: \
-         <input name=\"confirm\" autocomplete=\"off\" autocapitalize=\"none\" spellcheck=\"false\" \
-          autofocus style=\"padding:.35em;width:9em\"></label></p>\
-         <p><button class=\"x\" disabled style=\"font-size:1em;padding:.4em .9em\">Yes, remove {name}</button> \
-         <a href=\"/profiles\" style=\"margin-left:1em\">Keep it</a></p></form>\
+         <input class=\"field\" name=\"confirm\" autocomplete=\"off\" autocapitalize=\"none\" spellcheck=\"false\" \
+          autofocus></label></p>\
+         <p><button class=\"plain danger\" disabled>Yes, remove {name}</button> \
+         &nbsp; <a href=\"/profiles\">Keep it</a></p></form></main>\
          {REMOVE_SCRIPT}{PAGE_CLOSE}",
         name = xml_escape(&p.name),
         id = p.id
@@ -545,7 +527,7 @@ pub async fn add(
     };
     match added {
         Ok(id) => with_cookie(Some(id), "/"),
-        Err(err) => picker_page(&state, &headers, false, Some(&err.to_string())),
+        Err(err) => picker_page(&state, &headers, false, Some(&err.to_string())).await,
     }
 }
 
@@ -567,7 +549,8 @@ pub async fn delete(
         let Ok(Some(p)) = profiles::get(&store(&state), form.id) else {
             return Redirect::to("/profiles").into_response();
         };
-        return remove_page(&p, form.confirm.is_some());
+        let bar = bar(&state, current(&state, &headers).as_ref()).await;
+        return remove_page(&bar, &p, form.confirm.is_some());
     }
     if let Err(err) = profiles::delete(&store(&state), form.id) {
         tracing::warn!("deleting profile {}: {err:#}", form.id);
@@ -888,7 +871,7 @@ pub const WATCH_SCRIPT: &str = r#"<script>
         cover.remove();
         // The section goes with its last cover; else its count follows.
         var section = document.getElementById('continue');
-        var left = strip ? strip.querySelectorAll('.cover').length : 0;
+        var left = strip ? strip.querySelectorAll('[data-dismiss]').length : 0;
         if (!left) {
           if (section) section.remove();
           else if (strip) strip.remove();
@@ -899,8 +882,8 @@ pub const WATCH_SCRIPT: &str = r#"<script>
       });
     }).catch(function () {});
   }
-  // Capture phase, stopping there: the cards script (which opens the
-  // details card on a tap of the cover) must never see this click.
+  // Capture phase, stopping there: nothing else on the page has any
+  // business with this click.
   document.addEventListener('click', function (e) {
     var btn = e.target && e.target.closest ? e.target.closest('button.dismiss') : null;
     if (!btn) return;

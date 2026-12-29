@@ -1,3 +1,4 @@
+mod browse;
 mod config;
 mod counts;
 mod didl;
@@ -8,6 +9,7 @@ mod profiles;
 mod soap;
 mod ssdp;
 mod tree;
+mod ui;
 mod watch;
 mod xml;
 

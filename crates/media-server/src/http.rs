@@ -16,108 +16,11 @@ use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
 use crate::didl::{self, xml_escape, DLNA_FEATURES};
+use crate::browse::{self, browse_page, BrowseQuery};
 use crate::objectid::ObjectId;
 use crate::profiles;
+use crate::ui::{self, page_head, PAGE_CLOSE};
 use crate::{soap, tree, xml};
-
-/// Everything before <body>: doctype, <html>/<head>, charset, viewport,
-/// the title, the device icon as favicon / home-screen icon (the same
-/// PNGs device.xml advertises) and any page-specific head markup. Every
-/// page ends with PAGE_CLOSE.
-pub(crate) fn page_head(title: &str, extra: &str) -> String {
-    format!(
-        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <title>{title}</title>\
-         <link rel=\"icon\" type=\"image/png\" sizes=\"48x48\" href=\"/icon/48.png\">\
-         <link rel=\"icon\" type=\"image/png\" sizes=\"120x120\" href=\"/icon/120.png\">\
-         <link rel=\"apple-touch-icon\" href=\"/icon/120.png\">{BASE_STYLE}{extra}</head>\n"
-    )
-}
-
-/// Layout shared by every page. Widths and margins live here rather than
-/// inline so that phones get side padding (auto margins collapse to zero
-/// once the viewport is narrower than max-width, leaving text on the
-/// screen edge) and the detail page's poster stops floating beside a
-/// heading it would otherwise squeeze.
-const BASE_STYLE: &str = "<style>\
-html{-webkit-text-size-adjust:100%}\
-body{font-family:sans-serif;max-width:44em;margin:2em auto;padding:0 1.25rem 2rem;box-sizing:border-box}\
-body.detail{max-width:46em;line-height:1.5}\
-body.player{max-width:60em;margin:1.5em auto;background:#111;color:#ddd;overflow-x:hidden}\
-div.videowrap{position:relative;width:100vw;margin-left:calc(50% - 50vw)}\
-div.videowrap video{display:block;width:100%;max-height:85vh;background:#000}\
-div.videowrap:fullscreen{position:fixed;inset:0;width:100%;height:100%;margin:0;background:#000;display:flex;align-items:center;justify-content:center}div.videowrap:fullscreen video{width:100%;height:100%;max-height:100%;object-fit:contain}\
-video::-webkit-media-controls-fullscreen-button{display:none}\
-#fs{position:absolute;top:.8em;right:1.2em;font-size:1.1em;line-height:1;padding:.35em .5em;background:rgba(15,15,15,.7);color:#fff;border:1px solid #999;border-radius:4px;cursor:pointer;opacity:0;transition:opacity .3s;pointer-events:none}\
-div.videowrap.active #fs,#fs:focus-visible{opacity:1;pointer-events:auto}\
-div.videowrap:-webkit-full-screen{position:fixed;inset:0;width:100%;height:100%;margin:0;background:#000;display:flex;align-items:center;justify-content:center}div.videowrap:-webkit-full-screen video{width:100%;height:100%;max-height:100%;object-fit:contain}\
-img.art{float:right;max-width:220px;margin:0 0 1em 1.5em;border-radius:6px}\
-div.hdr{display:grid;grid-template-columns:1fr auto;grid-template-areas:\"top art\" \"desc art\";column-gap:1.5em;row-gap:.4em;align-items:start}\
-div.hdr-top{grid-area:top}div.hdr-desc{grid-area:desc}\
-div.hdr img.art{grid-area:art;float:none;margin:0 0 1em}\
-table{max-width:100%}td{overflow-wrap:anywhere}input{font-size:1rem}\
-.card{display:none;position:absolute;left:0;top:100%;z-index:10;width:32em;max-width:90vw;padding:.9em 1em;background:#1c1c1c;color:#ddd;border:1px solid #444;border-radius:6px;box-shadow:0 8px 22px rgba(0,0,0,.55);font-size:.85rem;font-weight:normal;line-height:1.5;text-align:left;box-sizing:border-box}\
-.card img{float:right;width:6em;margin:0 0 .6em .9em;border-radius:4px}\
-.card .facts{display:block;color:#9a9a9a;margin-top:.5em}.card .plot{display:block;margin-top:.5em}\
-.card .nav{display:flex;justify-content:space-between;gap:1.5em;clear:both;margin-top:.6em;padding-top:.5em;border-top:1px solid #3a3a3a}.card .nav span:last-child{text-align:right}\
-.card a:link,.card a:visited{color:#9cf}.card a:hover,.card a:active{color:#cef}\
-.card .go{display:block;clear:both;margin-top:.7em;text-align:right;font-weight:bold}\
-div.covers{display:flex;flex-wrap:wrap;gap:.6em;padding:.4em 0 14em}\
-div.covers .cover{flex:none;width:120px;height:180px}\
-div.covers .cover>a{display:block;width:100%;height:100%;border-radius:6px;background:#eee;box-sizing:border-box}\
-div.covers .cover>a img{display:block;width:100%;height:100%;object-fit:cover;border-radius:6px}\
-div.covers .cover>a.noart{display:flex;align-items:center;justify-content:center;text-align:center;padding:.6em;border:2px solid #999;background:none;color:#333;font-size:.85em;line-height:1.3;text-decoration:none;overflow-wrap:anywhere}\
-div.covers .cover>a:hover{outline:2px solid #0645ad;outline-offset:1px}\
-[data-card]{position:relative}\
-@media (hover:hover){[data-card].show .card.loaded,[data-card]:focus-within .card.loaded{display:block}}\
-[data-card].open .card.loaded{display:block}div.covers .cover.open>a{outline:2px solid #0645ad;outline-offset:1px}\
-[data-card] .card{margin-top:.35em;cursor:default}[data-card].flip .card{left:auto;right:0}\
-[data-card].up .card{top:auto;bottom:100%;margin-top:0;margin-bottom:.35em}\
-body.kbd [data-card]:not(:focus-within) .card{display:none!important}\
-p.controls{display:flex;flex-wrap:wrap;gap:.3em 1.5em;align-items:baseline}\
-html a.home,html a.home:link,html a.home:visited,html a.home:hover,html a.home:active{color:inherit;text-decoration:none;font-size:1.15em;line-height:1}\
-html a.home:hover{opacity:.65}\
-p.controls input[type=checkbox]{vertical-align:middle;margin:0 .3em 0 0;position:relative;top:-.08em}\
-p.who{float:right;margin:0 0 0 1em;font-size:.9em}\
-.wnote{color:#777;font-size:.85em;margin-left:.6em;white-space:nowrap}\
-.wnote{display:inline-flex;align-items:center}\
-.wnote button.forget{margin-left:.35em;width:1.4em;height:1.4em;padding:0;line-height:1;font-size:.95em;display:inline-flex;align-items:center;justify-content:center;border-radius:50%;border:1px solid #aaa;background:#fff;color:#555;cursor:pointer;opacity:0;transition:opacity .15s}\
-[data-watch]:hover .wnote button.forget,.wnote button.forget:focus-visible{opacity:1}@media (hover:none){.wnote button.forget{opacity:.8}}\
-li.row input[data-seen]{flex:none;margin:0 .5em 0 0}\
-li.row .rt{margin-left:auto;padding-left:1em;display:flex;align-items:center;gap:.6em;flex-shrink:0}\
-li.row .rt .wnote{margin:0}\
-div.covers.cont{padding:.4em 0 .6em}\
-details.cont{margin:.8em 0 0}details.cont>summary{cursor:pointer}\
-details.cont>summary h2{display:inline;font-size:1.1em;margin:0}details.cont>summary .n{color:#777;font-size:.9em}\
-div.covers .cover.cw{height:auto;position:relative}\
-div.covers .cover.cw>a{height:180px}\
-div.covers .cover.cw .cap{display:block;font-size:.75em;line-height:1.3;margin-top:.3em;color:#444;overflow-wrap:anywhere}\
-div.covers .cover.cw button.dismiss{position:absolute;top:4px;right:4px;width:1.7em;height:1.7em;padding:0;line-height:1;font-size:.9em;border-radius:50%;border:1px solid #888;background:rgba(255,255,255,.92);color:#333;cursor:pointer;display:none}\
-div.covers .cover.cw:hover button.dismiss,div.covers .cover.cw:focus-within button.dismiss{display:block}\
-@media (hover:none){div.covers .cover.cw button.dismiss{display:block}}\
-#cmenu{position:fixed;z-index:20;background:#fff;color:#111;border:1px solid #888;border-radius:4px;box-shadow:0 4px 14px rgba(0,0,0,.25);padding:.25em}\
-#cmenu button{display:block;width:100%;text-align:left;background:none;border:0;padding:.4em .8em;font-size:.9rem;cursor:pointer;white-space:nowrap}\
-#cmenu button:hover{background:#eee}\
-dialog#ask{padding:0;border:1px solid #888;border-radius:8px;box-shadow:0 10px 30px rgba(0,0,0,.3);width:min(26em,90vw);background:#fff;color:#111;font-size:1rem}\
-dialog#ask::backdrop{background:rgba(0,0,0,.4)}\
-dialog#ask form{margin:0;padding:1.1em 1.3em}dialog#ask p{margin:0 0 1.1em;line-height:1.5}\
-dialog#ask .acts{display:flex;justify-content:flex-end;gap:.6em}\
-dialog#ask button{font:inherit;padding:.4em 1.1em;border-radius:5px;border:1px solid #888;background:#f4f4f4;color:#111;cursor:pointer}\
-dialog#ask button.ok{background:#0645ad;border-color:#0645ad;color:#fff}dialog#ask button:hover{filter:brightness(.93)}\
-@media (max-width:40em){\
-body{margin:1em auto;padding:0 1rem 1.5rem}\
-body.player{margin:.5em auto}\
-img.art{float:none;display:block;max-width:55%;margin:0 auto 1em}\
-div.hdr{grid-template-columns:1fr;grid-template-areas:\"top\" \"art\" \"desc\"}\
-div.hdr img.art{justify-self:center;margin:0 0 .5em}\
-div.covers{padding-bottom:1em}\
-li.row .rt .wnote{display:none}\
-[data-card] .card,[data-card].flip .card,[data-card].up .card{position:fixed;left:1rem;right:1rem;top:auto;bottom:1rem;width:auto;max-width:none;max-height:60vh;overflow:auto;margin:0}\
-h1{font-size:1.5em}}\
-</style>";
-
-pub(crate) const PAGE_CLOSE: &str = "\n</body></html>\n";
 
 /// Truncate on a word boundary with an ellipsis. Long synopses are cut
 /// down for the player's hover card and for link-preview descriptions.
@@ -136,7 +39,7 @@ fn truncate_words(text: &str, max: usize) -> String {
 /// absolute against the origin the visitor actually used; the image is
 /// the downscaled /art/{id}/og.jpg rendition because several platforms
 /// silently drop preview images beyond a few hundred KB.
-fn og_meta(
+pub(crate) fn og_meta(
     base: &str,
     path: &str,
     kind: &str,
@@ -319,7 +222,7 @@ pub fn router_tls(state: Arc<AppState>) -> Router {
 /// Absolute URL prefix for links that leave the page (playlists): the
 /// host the client actually used when over HTTPS, else the canonical
 /// UPnP base URL.
-fn request_base_url(state: &AppState, headers: &HeaderMap, https: bool) -> String {
+pub(crate) fn request_base_url(state: &AppState, headers: &HeaderMap, https: bool) -> String {
     if !https {
         return state.base_url.clone();
     }
@@ -373,7 +276,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/",
             get(|s: State<Arc<AppState>>, h: HeaderMap, https: Option<Extension<Https>>| {
-                browse_page(s, Path("0".into()), h, https)
+                browse_page(s, Path("0".into()), Query(BrowseQuery::default()), h, https)
             }),
         )
         .route(
@@ -387,7 +290,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/browse",
             get(|s: State<Arc<AppState>>, h: HeaderMap, https: Option<Extension<Https>>| {
-                browse_page(s, Path("0".into()), h, https)
+                browse_page(s, Path("0".into()), Query(BrowseQuery::default()), h, https)
             }),
         )
         .route("/browse/{oid}", get(browse_page))
@@ -649,20 +552,6 @@ fn parse_search_criteria(criteria: &str) -> (Vec<String>, ClassFilter) {
     (limit_terms(terms), class)
 }
 
-/// The search box shown on browse pages, scoped to the current container.
-fn search_form(scope_oid: &str, current: &str) -> String {
-    format!(
-        "<form action=\"/search\" method=\"get\" style=\"margin:.6em 0\">\
-         <input type=\"hidden\" name=\"in\" value=\"{}\">\
-         <input name=\"mq\" value=\"{}\" autocomplete=\"off\" \
-          placeholder=\"Search here and below…\" \
-          style=\"padding:.35em;width:16em\"> \
-         <button type=\"submit\">Search</button></form>",
-        xml_escape(scope_oid),
-        xml_escape(current)
-    )
-}
-
 /// Whether a child is worth walking when flattening its parent. A section
 /// exposes the same items through many views — All Movies, Recently Added,
 /// By Year, By Decade, By Genre, By Director, By Franchise, By Rating,
@@ -844,10 +733,13 @@ async fn search_page(
     let scope_title = tree::browse_metadata(&conn, &scope)
         .ok()
         .map(|e| match e {
-            tree::Entry::Container { title, .. } => title,
+            tree::Entry::Container { title, .. } if scope != ObjectId::Root => browse::heading(&scope, &title),
+            tree::Entry::Container { .. } => "the library".to_string(),
             tree::Entry::Item { item, .. } => item.title,
         })
-        .unwrap_or_else(|| "Media".to_string());
+        .unwrap_or_else(|| "the library".to_string());
+    let profile = crate::watch::current(&state, &headers);
+    let bar = ui::bar(&conn, ui::Tab::None, (&scope, &scope_title, &q.q), profile.as_ref());
     let hits = if terms.is_empty() {
         Ok(Vec::new())
     } else {
@@ -862,15 +754,25 @@ async fn search_page(
         }
     };
 
-    let profile = crate::watch::current(&state, &headers);
     let states = profile.as_ref().map(|p| crate::watch::states_for(&state, p, hits.iter()));
-    let mut rows = String::new();
-    for item in &hits {
-        rows.push_str(&listing_row(item, states.as_ref()));
-    }
-    // Movies among the hits get their covers under the list, as on any
-    // grouping page.
-    let covers = covers_html(hits.iter());
+    // Films as posters, then episodes and songs as rows.
+    let (films, others): (Vec<_>, Vec<_>) =
+        hits.iter().cloned().partition(|i| i.kind == media_db::MediaKind::Movies);
+    let wall = if films.is_empty() {
+        String::new()
+    } else {
+        let tiles: String = films.iter().map(|f| ui::film_tile(f, states.as_ref())).collect();
+        format!("<div class=\"wall\">{tiles}</div>")
+    };
+    let rows = browse::rows_html(&others, states.as_ref());
+    let results = if wall.is_empty() || rows.is_empty() {
+        format!("{wall}{rows}")
+    } else {
+        format!(
+            "<section><div class=\"head\"><h2>Films</h2></div>{wall}</section>\
+             <section><div class=\"head\"><h2>Episodes and songs</h2></div>{rows}</section>"
+        )
+    };
     let summary = if terms.is_empty() {
         "Enter a search term.".to_string()
     } else if hits.is_empty() {
@@ -888,21 +790,46 @@ async fn search_page(
             xml_escape(&scope_title)
         )
     };
-    let head = page_head("Search", "");
+    // A search within a container that isn't what was wanted is one click
+    // from the whole library.
+    let wider = if scope == ObjectId::Root || terms.is_empty() {
+        String::new()
+    } else {
+        let words = url_words(&q.q);
+        format!(
+            "<p class=\"crumb\"><a href=\"/browse/{}\">← {}</a> &nbsp; <a href=\"/search?in=0&amp;mq={words}\">Search everything</a></p>",
+            xml_escape(&scope_id),
+            xml_escape(&scope_title)
+        )
+    };
+    let body = format!(
+        "<main>{wider}<div class=\"listing\"><h1>Search</h1><span class=\"n\">{summary}</span></div>{results}</main>"
+    );
     let html = format!(
-        "{head}<body>{chip}\
-         <h1>Search</h1>\
-         <p><a href=\"/browse/{}\">← Back to {}</a></p>{}\
-         <p>{summary}</p>\
-         <ul style=\"list-style:none;padding:0;line-height:1.7\">{rows}</ul>{covers}{cards_script}{watch_script}{PAGE_CLOSE}",
-        xml_escape(&scope_id),
-        xml_escape(&scope_title),
-        search_form(&scope_id, &q.q),
-        chip = crate::watch::chip_html(profile.as_ref()),
-        cards_script = if rows.contains("data-card") || !covers.is_empty() { CARDS_SCRIPT } else { "" },
-        watch_script = if rows.contains("data-seen") { crate::watch::WATCH_SCRIPT } else { "" }
+        "{}<body>{bar}{body}{}{PAGE_CLOSE}",
+        page_head("Search", ""),
+        scripts_for(&body)
     );
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
+}
+
+/// Words as they go into a link's query string.
+fn url_words(words: &str) -> String {
+    words
+        .bytes()
+        .map(|b| match b {
+            b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// The scripts a page's markup calls for: the hover cards, and the seen
+/// ticks and Continue watching buttons.
+pub(crate) fn scripts_for(body: &str) -> String {
+    let cards = if body.contains("data-card=") { CARDS_SCRIPT } else { "" };
+    let watch = ["data-seen=", "data-dismiss=", "data-forget="].iter().any(|a| body.contains(a));
+    format!("{cards}{}", if watch { crate::watch::WATCH_SCRIPT } else { "" })
 }
 
 /// The same search results as an M3U.
@@ -934,201 +861,6 @@ async fn search_playlist(
 }
 
 
-/// HTML mirror of the virtual tree: every container is browsable and
-/// offers its playlist; items link to their streams.
-async fn browse_page(
-    State(state): State<Arc<AppState>>,
-    Path(oid): Path<String>,
-    headers: HeaderMap,
-    https: Option<Extension<Https>>,
-) -> Response {
-    let Some(node) = ObjectId::parse(&oid) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let profile = crate::watch::current(&state, &headers);
-    let conn = state.db.lock().await;
-    let (title, parent_id, art_item) = tree::browse_metadata(&conn, &node)
-        .ok()
-        .map(|entry| match entry {
-            tree::Entry::Container { title, parent, art_item, .. } => {
-                (title, Some(parent), art_item)
-            }
-            tree::Entry::Item { item, .. } => (item.title, None, None),
-        })
-        .unwrap_or_else(|| ("Browse".to_string(), None, None));
-    // "Back to <parent>" one level up; the root points at itself, so skip.
-    let back_link = parent_id
-        .filter(|p| *p != oid)
-        .and_then(|p| {
-            let parent_node = ObjectId::parse(&p)?;
-            let parent_title = match tree::browse_metadata(&conn, &parent_node).ok()? {
-                tree::Entry::Container { title, .. } => title,
-                tree::Entry::Item { item, .. } => item.title,
-            };
-            let label = if parent_node == ObjectId::Root {
-                "Back to top".to_string()
-            } else {
-                format!("Back to {}", xml_escape(&parent_title))
-            };
-            Some(format!("<p><a href=\"/browse/{p}\">← {label}</a></p>"))
-        })
-        .unwrap_or_default();
-    let children = tree::browse_children(&conn, &node, state.recent_count);
-    // A series page also gets the season × episode ratings grid.
-    let series_episodes = match &node {
-        ObjectId::TvSeries(series) => tv::series_episodes(&conn, series).unwrap_or_default(),
-        _ => Vec::new(),
-    };
-    // The home page offers the picker until a profile is chosen. With
-    // one, every container page carries the profile's continue-watching
-    // gallery between the header and the listing, narrowed to what lies
-    // under that container.
-    let mine = match (&node, &profile) {
-        (ObjectId::Root, None) => crate::watch::home_picker_html(&state),
-        _ => String::new(),
-    };
-    let cont = match &profile {
-        Some(p) => crate::watch::continue_html(&state, &conn, p, &node, state.recent_count, state.continue_count),
-        None => String::new(),
-    };
-    // Series and season pages carry the description (and, for a series,
-    // the IMDb rating/link) ingested from tvshow.nfo / season.nfo. The
-    // raw plot is kept alongside the rendered HTML for the OG tags.
-    let (description, og_plot) = match &node {
-        ObjectId::TvSeries(series) => tv::series_info(&conn, series)
-            .ok()
-            .flatten()
-            .map(|meta| (series_meta_html(&meta), meta.plot))
-            .unwrap_or_default(),
-        ObjectId::TvSeason { series, season } => tv::season_info(&conn, series, *season)
-            .ok()
-            .flatten()
-            .map(|plot| {
-                (
-                    format!("<p style=\"max-width:38em\">{}</p>", xml_escape(&plot)),
-                    Some(plot),
-                )
-            })
-            .unwrap_or_default(),
-        _ => (String::new(), None),
-    };
-    let leaf_counts = crate::counts::for_children(&state, &conn, &node);
-    drop(conn);
-    let children = match children {
-        Ok(c) => c,
-        Err(err) => {
-            tracing::warn!("browse {oid}: {err:#}");
-            return StatusCode::NOT_FOUND.into_response();
-        }
-    };
-    let search_box = search_form(&oid, "");
-    let states = profile.as_ref().map(|p| {
-        let listed = children.iter().filter_map(|e| match e {
-            tree::Entry::Item { item, .. } => Some(item),
-            _ => None,
-        });
-        crate::watch::states_for(&state, p, listed.chain(series_episodes.iter()))
-    });
-    let grid = episode_grid_html(&series_episodes, states.as_ref());
-    // A leaf grouping of movies (a franchise, a genre, a year, All Movies)
-    // also gets its covers under the listing (covers_html).
-    let covers = covers_html(children.iter().filter_map(|e| match e {
-        tree::Entry::Item { item, .. } => Some(item),
-        _ => None,
-    }));
-    let mut rows = String::new();
-    for entry in children {
-        match entry {
-            tree::Entry::Container { id, title, .. } => {
-                let count = ObjectId::parse(&id)
-                    .and_then(|child| leaf_counts.get(&crate::counts::canon(&child)).copied())
-                    .map(|n| format!(" <span style=\"color:#666\">({n})</span>"))
-                    .unwrap_or_default();
-                rows.push_str(&format!(
-                    "<li>📁 <a href=\"/browse/{id}\">{}</a>{count}</li>",
-                    xml_escape(&title)
-                ));
-            }
-            tree::Entry::Item { item, .. } => rows.push_str(&listing_row(&item, states.as_ref())),
-        }
-    }
-    // A container with representative art (a series or season, borrowing
-    // an episode's poster) shows it to the right of the header block —
-    // title, way up, search, then the description — the same shape every
-    // container page has, art or not; on narrow screens the art slots in
-    // between search and description (div.hdr in BASE_STYLE).
-    let art = art_item
-        .map(|id| format!("<img src=\"/art/{id}\" alt=\"\" class=\"art\">"))
-        .unwrap_or_default();
-    let description = if description.is_empty() {
-        String::new()
-    } else {
-        format!("<div class=\"hdr-desc\">{description}</div>")
-    };
-    // Shared links unfurl into a poster/description card. Series and
-    // season pages have both; other containers at least name themselves.
-    let og = og_meta(
-        &request_base_url(&state, &headers, https.is_some()),
-        &if oid == "0" { "/".to_string() } else { format!("/browse/{oid}") },
-        if matches!(node, ObjectId::TvSeries(_)) { "video.tv_show" } else { "website" },
-        &title,
-        og_plot.as_deref(),
-        art_item,
-        &state.friendly_name,
-    );
-    let picker_style = if node == ObjectId::Root { crate::watch::PROFILES_STYLE } else { "" };
-    let head = page_head(&xml_escape(&title), &format!("{og}{picker_style}"));
-    let html = format!(
-        "{head}<body>{chip}\
-         <div class=\"hdr\"><div class=\"hdr-top\"><h1>{}</h1>{back_link}{search_box}</div>\
-         {art}{description}</div>{mine}{cont}\
-         <ul style=\"list-style:none;padding:0;line-height:1.7\">{rows}</ul>{covers}{grid}{cards_script}{watch_script}{PAGE_CLOSE}",
-        xml_escape(&title),
-        chip = crate::watch::chip_html(profile.as_ref()),
-        cards_script = if rows.contains("data-card") || !covers.is_empty() || !cont.is_empty() { CARDS_SCRIPT } else { "" },
-        watch_script = if rows.contains("data-seen") || !cont.is_empty() { crate::watch::WATCH_SCRIPT } else { "" }
-    );
-    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
-}
-
-/// The cover grid under a listing of movies: their covers in the
-/// listing's order, wrapping into as many rows as it takes, each linking
-/// to the item; a movie without a poster holds its place as an outlined
-/// card with its name. Each cover carries an empty details card beside
-/// its link (not inside it: the card holds links of its own, and anchors
-/// do not nest) that CARDS_SCRIPT fills from /card/{id} on hover.
-/// Empty when the items hold no movies; the caller adds CARDS_SCRIPT
-/// when the page carries any card.
-fn covers_html<'a>(items: impl Iterator<Item = &'a media_db::BrowseItem>) -> String {
-    let mut strip = String::new();
-    for item in items.filter(|i| i.kind == media_db::MediaKind::Movies) {
-        if strip.is_empty() {
-            strip.push_str("<div class=\"covers\">");
-        }
-        let name = xml_escape(&item.title);   // as the row shows it (year included)
-        let link = if item.has_art {
-            format!(
-                "<a href=\"/item/{}\"><img src=\"{}\" alt=\"{name}\" loading=\"lazy\"></a>",
-                item.file_id,
-                art_url(item)
-            )
-        } else {
-            format!(
-                "<a class=\"noart\" href=\"/item/{}\"><span>{name}</span></a>",
-                item.file_id
-            )
-        };
-        strip.push_str(&format!(
-            "<span class=\"cover\" data-card=\"{}\">{link}<span class=\"card\"></span></span>",
-            item.file_id
-        ));
-    }
-    if !strip.is_empty() {
-        strip.push_str("</div>");
-    }
-    strip
-}
-
 /// An item's art URL, versioned by its extraction time when known so the
 /// response can be cached for a year: artwork changes re-extract the
 /// file, which changes the version and so the URL.
@@ -1141,37 +873,9 @@ pub(crate) fn art_url(item: &media_db::BrowseItem) -> String {
 }
 
 
-/// Series description plus an IMDb rating/link, same idiom as the detail
-/// page's facts table.
-fn series_meta_html(meta: &media_db::queries::tv::SeriesMeta) -> String {
-    let mut out = String::new();
-    if let Some(plot) = &meta.plot {
-        out.push_str(&format!("<p style=\"max-width:38em\">{}</p>", xml_escape(plot)));
-    }
-    let imdb = meta.imdb_id.as_deref().and_then(imdb_title_id);
-    let mut bits: Vec<String> = Vec::new();
-    if let Some(premiered) = &meta.premiered {
-        bits.push(format!("Premiered {}", xml_escape(&long_date(premiered))));
-    }
-    match (meta.rating, imdb) {
-        (Some(rating), Some(id)) => bits.push(format!(
-            "IMDb {rating:.1} / 10 — <a href=\"https://www.imdb.com/title/{id}/\">{id}</a>"
-        )),
-        (Some(rating), None) => bits.push(format!("IMDb {rating:.1} / 10")),
-        (None, Some(id)) => bits.push(format!(
-            "IMDb — <a href=\"https://www.imdb.com/title/{id}/\">{id}</a>"
-        )),
-        (None, None) => {}
-    }
-    if !bits.is_empty() {
-        out.push_str(&format!("<p style=\"color:#666\">{}</p>", bits.join(" · ")));
-    }
-    out
-}
-
 /// "2001-10-14" as "14 October 2001"; a bare year, or anything else, as
 /// it is.
-fn long_date(iso: &str) -> String {
+pub(crate) fn long_date(iso: &str) -> String {
     const MONTHS: [&str; 12] = [
         "January", "February", "March", "April", "May", "June",
         "July", "August", "September", "October", "November", "December",
@@ -1666,7 +1370,7 @@ async fn extract_subs(state: &AppState, id: i64, path: &std::path::Path, cache: 
 /// pointer can travel from the link down into the card without
 /// crossing a dead zone that would dismiss it.
 const PLAYER_STYLE: &str = r#"<style>
-#heading { position: relative; }
+#heading { position: relative; font-size: 1.5rem; }
 /* The way home, to the left of the title: normal weight, a little
    quieter than the title, in the text colour rather than a link's. */
 #heading a.home { font-weight: normal; color: #aaa; margin-right: .7em; vertical-align: .05em; }
@@ -1676,8 +1380,8 @@ const PLAYER_STYLE: &str = r#"<style>
 /* Dark surfaces (the player page, the card on either page): browser
    default link colours — navy visited links especially — vanish on
    near-black, so pin every link state to a light blue. */
-body.player a:link, body.player a:visited { color: #9cf; }
-body.player a:hover, body.player a:active { color: #cef; }
+body.player a:link, body.player a:visited { color: var(--accent); }
+body.player a:hover, body.player a:active { color: #8fe3cb; }
 /* Captions panel ("CC"): a fixed column down the right edge, the page
    re-centred in what remains. The body is centred by auto margins, so
    widening its max-width by the panel's width and handing that width
@@ -1695,9 +1399,9 @@ p.hint > .right { text-align: right; }
 #cc { font: inherit; font-size: .75rem; font-weight: bold; letter-spacing: .06em;
   padding: .1em .5em; background: none; color: #aaa; border: 1px solid #666; border-radius: 3px;
   cursor: pointer; }
-#cc[aria-pressed="true"] { background: #9cf; color: #111; border-color: #9cf; }
+#cc[aria-pressed="true"] { background: var(--accent); color: #111; border-color: var(--accent); }
 /* Lit, but the captions are in their own window: outlined, not filled. */
-#cc.detached { background: none; color: #9cf; border-color: #9cf; border-style: dashed; }
+#cc.detached { background: none; color: var(--accent); border-color: var(--accent); border-style: dashed; }
 body.cc { max-width: calc(60em + var(--ccw)); padding-right: calc(1.25rem + var(--ccw)); }
 body.cc div.videowrap { width: calc(100vw - var(--ccw)); margin-left: calc(50% - 50vw + var(--ccw) / 2); }
 /* Phones: no room beside the video, so the panel sits below the controls. */
@@ -1748,7 +1452,7 @@ const CC_STYLE: &str = concat!("<style>\n", r#"#cc-panel { position: fixed; top:
    faded and struck through while the program has no speaker data. */
 #cc-speakers svg { width: 1.5em; height: 1em; vertical-align: -.12em; fill: currentColor; overflow: visible; }
 #cc-speakers .strike { display: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
-#cc-panel .head #cc-speakers[data-state="on"] { color: #9cf; }
+#cc-panel .head #cc-speakers[data-state="on"] { color: var(--accent); }
 #cc-panel .head #cc-speakers[data-state="na"] { opacity: .35; cursor: default; }
 #cc-panel .head #cc-speakers[data-state="na"]:hover { background: none; color: #aaa; }
 #cc-speakers[data-state="na"] .strike { display: block; }
@@ -1759,7 +1463,7 @@ const CC_STYLE: &str = concat!("<style>\n", r#"#cc-panel { position: fixed; top:
 /* The way back to now, while the viewer has scrolled off elsewhere:
    pinned over the list's top or bottom edge, pulsing. */
 .cc-arrow { position: absolute; left: 50%; transform: translateX(-50%); z-index: 5;
-  padding: .25em .9em; border: 0; border-radius: 1em; background: #9cf; color: #111;
+  padding: .25em .9em; border: 0; border-radius: 1em; background: var(--accent); color: #111;
   font: inherit; font-weight: bold; cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,.5); }
 .cc-arrow[hidden] { display: none; }
 #cc-up { top: .5em; }
@@ -1778,13 +1482,13 @@ const CC_STYLE: &str = concat!("<style>\n", r#"#cc-panel { position: fixed; top:
 #cc-track a.cue.on { background: #26313f; color: #fff; }
 #cc-track a.cue time { flex: none; width: 3.4em; text-align: right; color: #777;
   font-size: .9em; font-variant-numeric: tabular-nums; }
-#cc-track a.cue.on time { color: #9cf; }
+#cc-track a.cue.on time { color: var(--accent); }
 /* A line with a known speaker (an .rttm sidecar): the speaker's colour
    as a bar along the timeline and the name, in that colour, before the
    text. */
 #cc-track a.cue.voiced { box-shadow: inset 3px 0 0 var(--who); }
 #cc-track a.cue .who { color: var(--who); font-weight: 600; font-size: .85em; margin-right: .5em; }
-#cc-now { position: absolute; left: 0; right: 0; height: 2px; background: #9cf; opacity: .6;
+#cc-now { position: absolute; left: 0; right: 0; height: 2px; background: var(--accent); opacity: .6;
   pointer-events: none; }
 #cc-panel .empty { padding: 1em .9em; color: #888; }
 "#, "</style>");
@@ -2150,130 +1854,87 @@ const CAPTIONS_SCRIPT: &str = r#"<script>
 })();
 </script>"#;
 
-/// Details cards on listings: any element carrying data-card — a cover
-/// in the grid, a row in the list — has its item's card fetched from
-/// /card/{id} the first time the pointer rests on it (a short delay, so
-/// sweeping across fetches nothing) or it takes focus, kept thereafter,
-/// and opened leftward when it would run off the right edge, upward when
-/// it would run off the bottom. Without hover (touch screens) rows stay
-/// plain links and the covers use taps instead: the first tap on a cover
-/// opens its card, a tap anywhere else closes it, and a second tap on the
-/// same cover — or a tap on the open card, which on a phone covers the
-/// bottom row, and which carries an "Open" link — goes to the media.
+/// The details cards on listings: an element marked data-card shows its
+/// card, fetched from /card/{id} the first time and kept, when the
+/// pointer has rested on it for a moment or the keyboard reaches it.
+/// Beside a poster (left of it near the right edge), under a row (above
+/// it near the bottom); always inside the window, over the page rather
+/// than in it, so a card neither lengthens the page nor is cut off by a
+/// strip that scrolls. Touch screens have no hover and get no cards: a
+/// tap goes to the item, whose page says it all.
 const CARDS_SCRIPT: &str = r#"<script>
 (function () {
-  var touch = matchMedia('(hover: none)').matches;
+  if (matchMedia('(hover: none)').matches) return;
   var timer = null, current = null;
   function target(node) { return node && node.closest ? node.closest('[data-card]') : null; }
-  function mainLink(el) { return el.querySelector('a[href]'); }
-  // Where the card opens: leftward when it would run off the right edge,
-  // and upward when it would run off the bottom of the viewport — so
-  // hovering never lengthens the page, which would summon a scrollbar
-  // and shift everything under the pointer.
   function place(el, card) {
-    var r = el.getBoundingClientRect();
-    var width = Math.min(parseFloat(getComputedStyle(card).width) || 440, innerWidth * 0.9);
-    el.classList.toggle('flip', r.left + width > innerWidth - 8);
-    var shown = getComputedStyle(card).display !== 'none';
-    if (!shown) card.style.display = 'block';
-    var height = card.offsetHeight + 6;
-    if (!shown) card.style.display = '';
-    el.classList.toggle('up', r.bottom + height > innerHeight && r.top - height >= 0);
+    var r = el.getBoundingClientRect(), x, y;
+    card.style.display = 'block';
+    var w = card.offsetWidth, h = card.offsetHeight;
+    card.style.display = '';
+    if (el.classList.contains('row')) {
+      x = r.left + 32;
+      y = r.bottom + h + 12 > innerHeight && r.top - h > 12 ? r.top - h - 4 : r.bottom + 4;
+    } else {
+      x = r.right + 10;
+      if (x + w > innerWidth - 8) x = r.left - w - 10;
+      y = r.top;
+    }
+    card.style.left = Math.max(8, Math.min(x, innerWidth - w - 8)) + 'px';
+    card.style.top = Math.max(8, Math.min(y, innerHeight - h - 8)) + 'px';
   }
   function show(el) {
     var card = el.querySelector('.card');
     if (!card) return;
+    el.classList.add('show');
     if (card.dataset.state === 'loaded') { place(el, card); return; }
     if (card.dataset.state) return;
-    place(el, card);
     card.dataset.state = 'loading';
     fetch('/card/' + el.dataset.card).then(function (r) {
       if (!r.ok) throw 0;
       return r.text();
     }).then(function (html) {
       card.innerHTML = html;
-      if (touch) {
-        // The sheet hides the cover it belongs to; give it a way through.
-        var go = document.createElement('a');
-        go.className = 'go';
-        go.href = mainLink(el).href;
-        go.textContent = 'Open ›';
-        card.appendChild(go);
-      }
       card.dataset.state = 'loaded';
       card.classList.add('loaded');
       place(el, card);
     }).catch(function () { delete card.dataset.state; });
   }
-  if (!touch) {
-    // One card at a time. Keyboard focus on an item puts the page in
-    // keyboard mode (body.kbd), where no hover card may show but the
-    // focused item's — whatever comes to lie under a resting pointer as
-    // cards open and close — until the pointer actually moves; a real
-    // move ends the mode and drops the focus, and hover takes over. Only
-    // a pointer that moved counts: a card hiding changes what is under a
-    // stationary pointer, and the browser reports that as a hover too.
-    // The card appears only once the pointer has rested a while — half a
-    // second on a list row, where sweeping down the list would otherwise
-    // flash a card per row; less on a cover, which is bigger and sparser
-    // — and hides the moment the pointer leaves. Keyboard focus is
-    // immediate.
-    var lastX = -1, lastY = -1;
-    function leave(el) {
-      el.classList.remove('show');
-      if (el === current) { current = null; clearTimeout(timer); }
-    }
-    document.addEventListener('mouseover', function (e) {
-      if (e.clientX === lastX && e.clientY === lastY) return;
-      lastX = e.clientX; lastY = e.clientY;
-      var el = target(e.target);
-      if (!el || el === current) return;
-      if (current) leave(current);
-      current = el;
-      document.body.classList.remove('kbd');
-      var focused = target(document.activeElement);
-      if (focused && focused !== el) document.activeElement.blur();
-      timer = setTimeout(function () {
-        el.classList.add('show');
-        show(el);
-      }, el.classList.contains('row') ? 500 : 200);
-    });
-    document.addEventListener('mouseout', function (e) {
-      var el = target(e.target);
-      if (el && !el.contains(e.relatedTarget)) leave(el);
-    });
-    document.addEventListener('focusin', function (e) {
-      var el = target(e.target);
-      if (!el) return;
-      document.body.classList.add('kbd');
-      show(el);
-    });
-  } else {
-    var open = null;
-    function close() {
-      if (open) { open.classList.remove('open'); open = null; }
-    }
-    document.addEventListener('click', function (e) {
-      var cover = e.target.closest ? e.target.closest('.cover') : null;
-      if (!cover) {
-        if (open && !(e.target.closest && e.target.closest('[data-card]') === open)) close();
-        return;
-      }
-      var link = e.target.closest('a');
-      if (link && link !== mainLink(cover)) return;   // a link inside the card: let it go
-      if (cover === open) {
-        // Second tap: through to the media — from the cover, or from the
-        // open card itself, which on a phone lies over the bottom row.
-        if (!link) location.href = mainLink(cover).href;
-        return;
-      }
-      e.preventDefault();
-      close();
-      open = cover;
-      cover.classList.add('open');
-      show(cover);
-    });
+  function leave() {
+    clearTimeout(timer);
+    if (current) current.classList.remove('show');
+    current = null;
   }
+  // One card at a time. Only a pointer that moved counts: a page that
+  // scrolls under a resting pointer reports what comes to lie under it
+  // as a hover too, which must not take over from the keyboard.
+  var lastX = -1, lastY = -1;
+  document.addEventListener('mouseover', function (e) {
+    if (e.clientX === lastX && e.clientY === lastY) return;
+    lastX = e.clientX; lastY = e.clientY;
+    var el = target(e.target);
+    if (el === current) return;
+    leave();
+    if (!el) return;
+    current = el;
+    timer = setTimeout(function () { show(el); }, 500);
+  });
+  document.documentElement.addEventListener('mouseleave', leave);
+  document.addEventListener('focusin', function (e) {
+    if (!e.target.matches || !e.target.matches(':focus-visible')) return;
+    var el = target(e.target);
+    if (el === current) return;
+    leave();
+    if (el) { current = el; show(el); }
+  });
+  // The card stays put while the page moves, so it goes, unless the
+  // keyboard is what brought it: then it follows its item.
+  addEventListener('scroll', function () {
+    if (!current) return;
+    var card = current.querySelector('.card.loaded');
+    if (current.querySelector(':focus-visible')) { if (card) place(current, card); }
+    else leave();
+  }, true);
 })();
 </script>"#;
 
@@ -2997,7 +2658,7 @@ fn neighbour_label(kind: media_db::MediaKind, season: Option<i64>, item: &media_
 }
 
 /// "« Prior episode: Title" on the left, "Next episode: Title »" on the
-/// right, spanning the same width as the details above.
+/// right.
 fn neighbour_nav_html(
     kind: media_db::MediaKind,
     season: Option<i64>,
@@ -3030,11 +2691,9 @@ fn neighbour_nav_html(
         })
         .unwrap_or_default();
     // Empty spans keep a lone "next" on the right and a lone "prior" on
-    // the left; clear:both drops the row below the floated poster.
+    // the left.
     format!(
-        "<p style=\"clear:both;display:flex;justify-content:space-between;gap:2em;\
-         margin-top:1.5em;padding-top:.8em;border-top:1px solid #ddd\">\
-         <span>{prev_html}</span><span style=\"text-align:right\">{next_html}</span></p>"
+        "<p class=\"siblings\"><span>{prev_html}</span><span>{next_html}</span></p>"
     )
 }
 
@@ -3087,7 +2746,7 @@ async fn play_page(
     );
 
     // Everything the detail page knows, in a hover card on the "details"
-    // link beside the heading — the same card the cover grid fetches.
+    // link beside the heading — the same card the listings fetch.
     let mut card = info_card(id, &detail, &context, true);
     // Prior/next for serial programs. neighbours() orders the whole
     // series, so the last episode of a season leads into the next season
@@ -3276,7 +2935,7 @@ async fn captions_page(State(state): State<Arc<AppState>>, Path(id): Path<i64>) 
 /// (series/season or artist/album), the plot cut to a card's worth, and
 /// a line of facts — IMDb rating linked to the entry, genre, director,
 /// duration, resolution, codec, size. The player renders it inline on
-/// its "details" link; the browse pages' cover grid fetches it from
+/// its "details" link; the listings fetch it from
 /// /card/{id} on hover.
 fn info_card(id: i64, detail: &files::ItemDetail, context: &str, link_imdb: bool) -> String {
     let mut heading = xml_escape(&detail.title);
@@ -3337,7 +2996,7 @@ fn info_card(id: i64, detail: &files::ItemDetail, context: &str, link_imdb: bool
 }
 
 /// The details card as an HTML fragment, for hover cards that load on
-/// demand (the cover grid). Escaped server-side like every page; the
+/// demand (the listings). Escaped server-side like every page; the
 /// page drops it into the card element as-is.
 async fn card_fragment(State(state): State<Arc<AppState>>, Path(id): Path<i64>) -> Response {
     let detail = {
@@ -3370,137 +3029,8 @@ fn fps_label(fps: f64) -> String {
     }
 }
 
-fn is_uhd(width: Option<i64>, height: Option<i64>) -> bool {
+pub(crate) fn is_uhd(width: Option<i64>, height: Option<i64>) -> bool {
     width.unwrap_or(0) > 1920 || height.unwrap_or(0) > 1080
-}
-
-/// One listing row: 4K chip, title, and the IMDb rating (movies and
-/// episodes that have one) boxed at the right edge.
-fn listing_row(item: &media_db::BrowseItem, states: Option<&crate::watch::States>) -> String {
-    let chip = if item.kind == media_db::MediaKind::Music {
-        String::new()
-    } else {
-        uhd_chip(is_uhd(item.width, item.height))
-    };
-    // With a profile, a seen tick leads the row and a note ("12:34 left
-    // · yesterday") sits at the right, just left of the rating, in one
-    // right-aligned group (watch::row_marks); the note gives way on
-    // narrow screens (BASE_STYLE).
-    let (tick, note) = crate::watch::row_marks(item, states);
-    // data-card: the row opens the item's details card on hover or focus,
-    // like a cover in the grid (CARDS_SCRIPT fills it from /card/{id}).
-    format!(
-        "<li class=\"row\" data-card=\"{0}\" data-watch style=\"display:flex;align-items:center\">\
-         {tick}{chip}<a href=\"/item/{0}\">{1}</a><span class=\"rt\">{note}{2}</span>\
-         <span class=\"card\"></span></li>",
-        item.file_id,
-        xml_escape(&item.title),
-        rating_chip(item.rating)
-    )
-}
-
-/// (background, text) for a rating: green from 7.5, yellow from 5.5, red
-/// below — white text on green/red, dark on yellow.
-fn rating_colours(rating: f64) -> (&'static str, &'static str) {
-    if rating >= 7.5 {
-        ("#2e7d32", "#fff")
-    } else if rating >= 5.5 {
-        ("#fbc02d", "#222")
-    } else {
-        ("#c62828", "#fff")
-    }
-}
-
-/// The IMDb rating as a small coloured box at the right edge of a listing
-/// row. Empty when the item has no rating.
-fn rating_chip(rating: Option<f64>) -> String {
-    let Some(rating) = rating else {
-        return String::new();
-    };
-    let (background, colour) = rating_colours(rating);
-    format!(
-        "<span title=\"IMDb rating\" style=\"flex-shrink:0;\
-         font-size:.75em;font-weight:bold;color:{colour};background:{background};\
-         border-radius:3px;padding:.1em .45em;min-width:2.4em;\
-         text-align:center\">{rating:.1}</span>"
-    )
-}
-
-/// Season × episode grid of rating boxes for a series page: seasons down,
-/// episode numbers across, each box linking to the episode's page. Grey
-/// "–" for episodes without a rating; blank where a number is missing.
-/// Empty when nothing is numbered.
-fn episode_grid_html(episodes: &[media_db::BrowseItem], states: Option<&crate::watch::States>) -> String {
-    let numbered: Vec<&media_db::BrowseItem> = episodes
-        .iter()
-        .filter(|e| e.season.is_some() && e.episode.is_some_and(|n| n > 0))
-        .collect();
-    let Some(max_episode) = numbered.iter().filter_map(|e| e.episode).max() else {
-        return String::new();
-    };
-    let mut seasons: Vec<i64> = numbered.iter().filter_map(|e| e.season).collect();
-    seasons.sort_unstable();
-    seasons.dedup();
-
-    let label = "color:#666;font-size:.75em;font-weight:normal;text-align:center;padding:0 .2em";
-    let mut html = String::from(
-        "<h2 style=\"font-size:1em;margin-top:1.5em\">Episode ratings</h2>\
-         <div style=\"overflow-x:auto\"><table style=\"border-collapse:separate;\
-         border-spacing:3px;font-size:.85em\"><tr><th></th>",
-    );
-    for n in 1..=max_episode {
-        html.push_str(&format!("<th style=\"{label}\">{n}</th>"));
-    }
-    html.push_str("</tr>");
-    for season in seasons {
-        html.push_str(&format!("<tr><th style=\"{label}\">S{season}</th>"));
-        for n in 1..=max_episode {
-            let cell = numbered
-                .iter()
-                .find(|e| e.season == Some(season) && e.episode == Some(n));
-            match cell {
-                Some(e) => {
-                    let (background, colour, text) = match e.rating {
-                        Some(r) => {
-                            let (bg, fg) = rating_colours(r);
-                            (bg, fg, format!("{r:.1}"))
-                        }
-                        None => ("#ddd", "#555", "–".to_string()),
-                    };
-                    // A seen episode is ringed, one left part-way dashed.
-                    let row = states.and_then(|s| profiles::item_key(e).and_then(|k| s.get(&k)));
-                    let (ring, mark) = match row {
-                        Some(r) if r.watched => (";outline:2px solid #333;outline-offset:-2px", " · seen"),
-                        Some(r) if r.in_progress() => (";outline:2px dashed #333;outline-offset:-2px", " · part-way"),
-                        _ => ("", ""),
-                    };
-                    html.push_str(&format!(
-                        "<td><a href=\"/item/{}\" title=\"S{season:02}E{n:02} · {}{mark}\" \
-                         style=\"display:block;min-width:2.6em;padding:.15em .2em;\
-                         text-align:center;font-weight:bold;text-decoration:none;\
-                         border-radius:3px;color:{colour};background:{background}{ring}\">{text}</a></td>",
-                        e.file_id,
-                        xml_escape(&e.title)
-                    ));
-                }
-                None => html.push_str("<td></td>"),
-            }
-        }
-        html.push_str("</tr>");
-    }
-    html.push_str("</table></div>");
-    html
-}
-
-/// A small "4K" chip; hidden-but-space-reserving for non-4K rows so
-/// listing titles align.
-fn uhd_chip(uhd: bool) -> String {
-    let visibility = if uhd { "" } else { "visibility:hidden" };
-    format!(
-        "<span style=\"display:inline-block;font-size:.7em;border:1px solid #999;\
-         border-radius:3px;padding:0 .3em;margin-right:.5em;color:#666;\
-         vertical-align:middle;{visibility}\">4K</span>"
-    )
 }
 
 fn human_size(bytes: i64) -> String {
@@ -3523,7 +3053,110 @@ fn human_duration(ms: i64) -> String {
     format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
 }
 
-/// Detail page: everything the catalog knows about one item.
+/// Whether this browser is known not to play this file, as (what the
+/// file is, the browser). Verified the hard way: Firefox neither
+/// range-streams non-WebM Matroska (it downloads the whole file
+/// linearly) nor, on most platforms, decodes HEVC; Safari does HEVC fine
+/// (VideoToolbox) but cannot open the Matroska container at all.
+fn unplayable(headers: &HeaderMap, detail: &files::ItemDetail) -> Option<(&'static str, &'static str)> {
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let is_firefox = user_agent.contains("Firefox/") && !user_agent.contains("Seamonkey");
+    let is_safari = user_agent.contains("Safari/")
+        && !user_agent.contains("Chrome/")
+        && !user_agent.contains("Chromium/")
+        && !user_agent.contains("CriOS/")
+        && !user_agent.contains("Edg/");
+    let is_mkv = detail.mime == "video/x-matroska";
+    let is_hevc = matches!(detail.video_codec.as_deref(), Some("hevc") | Some("h265") | Some("x265"));
+    if is_firefox && (is_mkv || is_hevc) {
+        let what = match (is_mkv, is_hevc) {
+            (true, true) => "an MKV with HEVC video",
+            (true, false) => "an MKV file",
+            _ => "HEVC video",
+        };
+        Some((what, "Firefox"))
+    } else if is_safari && is_mkv {
+        Some(("an MKV file", "Safari"))
+    } else {
+        None
+    }
+}
+
+/// "193 kbps", "6.6 Mbps".
+fn bitrate_label(kbps: i64) -> String {
+    if kbps >= 1000 {
+        format!("{:.1} Mbps", kbps as f64 / 1000.0)
+    } else {
+        format!("{kbps} kbps")
+    }
+}
+
+/// What the file is, for the folded table on an item's page. A video's
+/// audio figures say so: on their own they read as the picture's.
+fn file_facts(detail: &files::ItemDetail, captions: Option<String>) -> Vec<(&'static str, String)> {
+    let video = detail.kind != media_db::MediaKind::Music;
+    let mut facts: Vec<(&str, String)> = Vec::new();
+    if let Some(ms) = detail.duration_ms {
+        facts.push(("Duration", human_duration(ms)));
+    }
+    if let (Some(w), Some(h)) = (detail.width, detail.height) {
+        let fps = detail
+            .frame_rate
+            .map(|fps| format!(" @ {} fps", fps_label(fps)))
+            .unwrap_or_default();
+        facts.push(("Resolution", format!("{w} × {h}{fps}")));
+    }
+    let audio = detail.audio_profile.as_deref().or(detail.audio_codec.as_deref());
+    match (&detail.video_codec, audio) {
+        (Some(v), Some(a)) => facts.push(("Codecs", xml_escape(&format!("{v} video, {a} audio")))),
+        (Some(v), None) => facts.push(("Codecs", xml_escape(&format!("{v} video")))),
+        (None, Some(a)) => facts.push(("Codec", xml_escape(a))),
+        (None, None) => {}
+    }
+    // The whole file's, picture and sound together. Bits per millisecond
+    // are kilobits per second.
+    if let Some(ms) = detail.duration_ms.filter(|ms| video && *ms > 0) {
+        facts.push(("Bitrate", bitrate_label(detail.size.saturating_mul(8) / ms)));
+    }
+    if let Some(kbps) = detail.audio_bitrate {
+        facts.push((if video { "Audio bitrate" } else { "Bitrate" }, bitrate_label(kbps)));
+    }
+    if let Some(hz) = detail.audio_sample_rate {
+        let khz = hz as f64 / 1000.0;
+        let label = if khz.fract() == 0.0 { format!("{khz:.0} kHz") } else { format!("{khz:.1} kHz") };
+        facts.push((if video { "Audio sample rate" } else { "Sample rate" }, label));
+    }
+    if let Some(bits) = detail.audio_bit_depth {
+        facts.push((if video { "Audio bit depth" } else { "Bit depth" }, format!("{bits}-bit")));
+    }
+    if let Some(n) = detail.audio_channels {
+        let label = match n {
+            1 => "mono".to_string(),
+            2 => "stereo".to_string(),
+            6 => "5.1".to_string(),
+            8 => "7.1".to_string(),
+            n => format!("{n} channels"),
+        };
+        facts.push((if video { "Audio channels" } else { "Channels" }, label));
+    }
+    if let Some(container) = &detail.container {
+        facts.push(("Container", xml_escape(container)));
+    }
+    if let Some(captions) = captions {
+        facts.push(("Captions", captions));
+    }
+    facts.push(("File size", human_size(detail.size)));
+    facts.push(("MIME type", xml_escape(&detail.mime)));
+    facts.push(("Added", xml_escape(&detail.added_at_text)));
+    facts.push(("File", xml_escape(&detail.rel_path)));
+    facts
+}
+
+/// Detail page: a banner with what a viewer wants to know and do, what
+/// is next to it, and what the file is folded away below.
 async fn item_page(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
@@ -3544,241 +3177,103 @@ async fn item_page(
         }
     };
     let (prev, next) = neighbours(&conn, &detail);
-    drop(conn);
-    let nav = neighbour_nav_html(detail.kind, detail.season, prev.as_ref(), next.as_ref());
+    // The rest of a film's franchise.
+    let franchise: Vec<media_db::BrowseItem> = detail
+        .collection
+        .as_deref()
+        .and_then(|name| queries::movies::by_franchise(&conn, name).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| f.file_id != id && !f.renditions.iter().any(|r| r.file_id == id))
+        .collect();
     let profile = crate::watch::current(&state, &headers);
-    let seen_line = crate::watch::detail_marks(&detail, &state, profile.as_ref());
+    let bar = ui::bar(&conn, ui::Tab::Section(detail.kind), (&ObjectId::Root, "", ""), profile.as_ref());
+    drop(conn);
+    let music = detail.kind == media_db::MediaKind::Music;
+    let nav = neighbour_nav_html(detail.kind, detail.season, prev.as_ref(), next.as_ref());
 
-    let mut heading = xml_escape(&detail.title);
-    if let Some(year) = detail.year {
-        heading.push_str(&format!(" ({year})"));
-    }
-    // The 4K chip is markup for the <h1> only; <title> takes the plain text.
-    let mut heading_html = heading.clone();
-    if is_uhd(detail.width, detail.height) {
-        heading_html.push_str(" <span style=\"font-size:.45em;border:1.5px solid #666;\
-            border-radius:4px;padding:.05em .35em;color:#555;vertical-align:middle\">4K</span>");
-    }
-    let subtitle = match (&detail.series, detail.season, detail.episode) {
-        (Some(series), Some(season), Some(episode)) => tv_context_html(series, season, episode),
-        _ => music_context_html(&detail, true),
-    };
-
-    let mut facts: Vec<(&str, String)> = Vec::new();
-    let imdb = detail.imdb_id.as_deref().and_then(imdb_title_id);
-    match (detail.rating, imdb) {
-        (Some(rating), Some(id)) => facts.push((
-            "IMDb",
-            format!(
-                "{rating:.1} / 10 — <a href=\"https://www.imdb.com/title/{id}/\">{id}</a>"
-            ),
-        )),
-        (Some(rating), None) => facts.push(("IMDb rating", format!("{rating:.1} / 10"))),
-        (None, Some(id)) => facts.push((
-            "IMDb",
-            format!("<a href=\"https://www.imdb.com/title/{id}/\">{id}</a>"),
-        )),
-        (None, None) => {}
-    }
-    if let Some(aired) = &detail.aired {
-        facts.push(("Aired", xml_escape(&long_date(aired))));
-    }
-    // Genre and director labels link into their browse categories.
-    if !genre_pairs.is_empty() {
-        let prefix = match detail.kind {
-            media_db::MediaKind::Music => "mu:genre",
-            _ => "mv:genre",
-        };
-        let links: Vec<String> = genre_pairs
-            .iter()
-            .map(|(gid, name)| {
-                format!("<a href=\"/browse/{prefix}:{gid}\">{}</a>", xml_escape(name))
-            })
-            .collect();
-        facts.push(("Genre", links.join(", ")));
-    } else if let Some(genre) = &detail.genre {
-        facts.push(("Genre", xml_escape(genre)));
-    }
-    if let Some(collection) = &detail.collection {
-        facts.push((
-            "Franchise",
-            format!(
-                "<a href=\"/browse/{}\">{}</a>",
-                ObjectId::MoviesFranchise(collection.clone()).to_id(),
-                xml_escape(collection)
-            ),
-        ));
-    }
-    if !director_pairs.is_empty() {
-        let links: Vec<String> = director_pairs
-            .iter()
-            .map(|(did, name)| {
-                format!("<a href=\"/browse/mv:director:{did}\">{}</a>", xml_escape(name))
-            })
-            .collect();
-        facts.push(("Director", links.join(", ")));
-    } else if let Some(director) = &detail.director {
-        facts.push(("Director", xml_escape(director)));
-    }
-    if let Some(ms) = detail.duration_ms {
-        facts.push(("Duration", human_duration(ms)));
-    }
-    if let (Some(w), Some(h)) = (detail.width, detail.height) {
-        let fps = detail
-            .frame_rate
-            .map(|fps| format!(" @ {} fps", fps_label(fps)))
-            .unwrap_or_default();
-        facts.push(("Resolution", format!("{w} × {h}{fps}")));
-    }
-    let audio = detail.audio_profile.as_deref().or(detail.audio_codec.as_deref());
-    match (&detail.video_codec, audio) {
-        (Some(v), Some(a)) => facts.push(("Codecs", xml_escape(&format!("{v} video, {a} audio")))),
-        (Some(v), None) => facts.push(("Codecs", xml_escape(&format!("{v} video")))),
-        (None, Some(a)) => facts.push(("Codec", xml_escape(a))),
-        (None, None) => {}
-    }
-    if let Some(kbps) = detail.audio_bitrate {
-        facts.push(("Bitrate", format!("{kbps} kbps")));
-    }
-    if let Some(hz) = detail.audio_sample_rate {
-        let khz = hz as f64 / 1000.0;
-        facts.push(("Sample rate", format!("{} kHz", if khz.fract() == 0.0 { format!("{khz:.0}") } else { format!("{khz:.1}") })));
-    }
-    if let Some(bits) = detail.audio_bit_depth {
-        facts.push(("Bit depth", format!("{bits}-bit")));
-    }
-    if let Some(n) = detail.audio_channels {
-        let label = match n {
-            1 => "mono".to_string(),
-            2 => "stereo".to_string(),
-            6 => "5.1".to_string(),
-            8 => "7.1".to_string(),
-            n => format!("{n} channels"),
-        };
-        facts.push(("Channels", label));
-    }
-    if let Some(container) = &detail.container {
-        facts.push(("Container", xml_escape(container)));
-    }
     // Which captions a video has: "web" ones the pages serve from a
     // same-name .srt sidecar, and text tracks embedded in the file.
-    if detail.kind != media_db::MediaKind::Music {
-        if let Some(servable) = &servable {
-            // Bitmap-only tracks count: a player like VLC draws them,
-            // even though the web player cannot.
-            let web = sidecar::is_regular_within(&servable.abs_path.with_extension("srt"), sidecar::MAX_TEXT);
-            let embedded = match embedded_subs(&state, id, &servable.abs_path).await {
-                EmbeddedSubs::Text(_) => Some("Embedded"),
-                EmbeddedSubs::BitmapOnly => Some("Embedded (bitmap: for players such as VLC, not the web player)"),
-                EmbeddedSubs::None => None,
-            };
-            let which = match (embedded, web) {
-                (Some(e), true) => format!("{e} and web (.srt sidecar)"),
-                (Some(e), false) => e.to_string(),
-                (None, true) => "Web (.srt sidecar)".to_string(),
-                (None, false) => "None".to_string(),
-            };
-            facts.push(("Captions", which));
-        }
-    }
-    facts.push(("File size", human_size(detail.size)));
-    facts.push(("MIME type", xml_escape(&detail.mime)));
-    facts.push(("Added", xml_escape(&detail.added_at_text)));
-    facts.push(("File", xml_escape(&detail.rel_path)));
-
-    let art = if detail.has_art {
-        format!(
-            "<img src=\"/art/{id}\" alt=\"\" class=\"art\">"
-        )
-    } else {
-        String::new()
-    };
-    let play_links = if detail.kind == media_db::MediaKind::Music {
-        String::new() // the player itself is on the page, below
-    } else {
-        // Known browser blind spots, verified the hard way: Firefox neither
-        // range-streams non-WebM Matroska (it downloads the whole file
-        // linearly) nor, on most platforms, decodes HEVC; Safari does HEVC
-        // fine (VideoToolbox) but cannot open the Matroska container at
-        // all. Warn rather than let anyone pull gigabytes for nothing.
-        let user_agent = headers
-            .get(header::USER_AGENT)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let is_firefox = user_agent.contains("Firefox/") && !user_agent.contains("Seamonkey");
-        let is_safari = user_agent.contains("Safari/")
-            && !user_agent.contains("Chrome/")
-            && !user_agent.contains("Chromium/")
-            && !user_agent.contains("CriOS/")
-            && !user_agent.contains("Edg/");
-        let is_mkv = detail.mime == "video/x-matroska";
-        let is_hevc = matches!(
-            detail.video_codec.as_deref(),
-            Some("hevc") | Some("h265") | Some("x265")
-        );
-        let problem = if is_firefox && (is_mkv || is_hevc) {
-            let what = match (is_mkv, is_hevc) {
-                (true, true) => "an MKV with HEVC video",
-                (true, false) => "an MKV file",
-                _ => "HEVC video",
-            };
-            Some((what, "Firefox"))
-        } else if is_safari && is_mkv {
-            Some(("an MKV file", "Safari"))
-        } else {
-            None
+    let mut captions = None;
+    if let Some(servable) = servable.as_ref().filter(|_| !music) {
+        // Bitmap-only tracks count: a player like VLC draws them,
+        // even though the web player cannot.
+        let web = sidecar::is_regular_within(&servable.abs_path.with_extension("srt"), sidecar::MAX_TEXT);
+        let embedded = match embedded_subs(&state, id, &servable.abs_path).await {
+            EmbeddedSubs::Text(_) => Some("Embedded"),
+            EmbeddedSubs::BitmapOnly => Some("Embedded (bitmap: for players such as VLC, not the web player)"),
+            EmbeddedSubs::None => None,
         };
-        let warning = problem
-            .map(|(what, browser)| {
-                format!(
-                    "<p style=\"color:#c00;font-size:.85em;max-width:38em\">⚠ This is {what}, \
-                     which {browser} likely cannot play — it may download the entire file \
-                     without ever starting. Use the direct stream link in VLC instead.</p>"
-                )
-            })
-            .unwrap_or_default();
-        format!(
-            "<p><a href=\"/play/{id}\" style=\"font-size:1.1em\">▶ Play in browser</a> \
-             &nbsp; <small><a href=\"/media/{id}\">direct stream</a></small></p>{warning}"
-        )
+        captions = Some(match (embedded, web) {
+            (Some(e), true) => format!("{e} and web (.srt sidecar)"),
+            (Some(e), false) => e.to_string(),
+            (None, true) => "Web (.srt sidecar)".to_string(),
+            (None, false) => "None".to_string(),
+        });
+    }
+
+    // Genre and director labels link into their browse categories.
+    let links = |prefix: &str, pairs: &[(i64, String)], plain: Option<&String>| -> Option<String> {
+        if pairs.is_empty() {
+            return plain.map(|p| xml_escape(p));
+        }
+        let list: Vec<String> = pairs
+            .iter()
+            .map(|(id, name)| format!("<a href=\"/browse/{prefix}:{id}\">{}</a>", xml_escape(name)))
+            .collect();
+        Some(list.join(", "))
     };
-    let plot = detail
-        .plot
-        .as_deref()
-        .filter(|p| !p.trim().is_empty())
-        .map(|p| format!("<p style=\"max-width:38em\">{}</p>", xml_escape(p)))
-        .unwrap_or_default();
-    let subtitle_html = if subtitle.is_empty() {
-        String::new()
-    } else {
-        format!("<p><strong>{subtitle}</strong></p>")
-    };
-    let rows: String = facts
-        .iter()
-        .map(|(k, v)| {
+    let genre_prefix = if music { "mu:genre" } else { "mv:genre" };
+    let hero = ui::Hero {
+        art: detail.has_art.then(|| format!("/art/{id}")),
+        kicker_html: match (&detail.series, detail.season, detail.episode) {
+            (Some(series), Some(season), Some(episode)) => tv_context_html(series, season, episode),
+            _ => music_context_html(&detail, true),
+        },
+        title: detail.title.clone(),
+        meta_html: [
+            detail.rating.map(ui::star),
+            detail.year.map(|y| y.to_string()),
+            detail.aired.as_deref().map(|d| format!("Aired {}", xml_escape(&long_date(d)))),
+            detail.duration_ms.and_then(ui::running_time),
+            links(genre_prefix, &genre_pairs, detail.genre.as_ref()),
+            links("mv:director", &director_pairs, detail.director.as_ref()).map(|d| format!("Directed by {d}")),
+            (!music && is_uhd(detail.width, detail.height)).then(|| "<span class=\"chip\">4K</span>".to_string()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        plot: detail.plot.clone(),
+        acts_html: if music {
+            String::new() // the player itself is on the page, below
+        } else {
+            let resuming = crate::watch::resume_secs(&detail, &state, profile.as_ref()).is_some();
             format!(
-                "<tr><td style=\"color:#666;padding-right:1em;white-space:nowrap\">{k}</td>\
-                 <td>{v}</td></tr>"
+                "<a class=\"btn go\" href=\"/play/{id}\">▶ {}</a>{}\
+                 <a class=\"btn\" href=\"/media/{id}\" title=\"The file itself, for VLC and other players\">Direct stream</a>{}",
+                if resuming { "Resume" } else { "Play" },
+                crate::watch::detail_marks(&detail, &state, profile.as_ref()),
+                detail.imdb_id.as_deref().and_then(imdb_title_id).map(browse::imdb_button).unwrap_or_default()
             )
-        })
+        },
+        ..ui::Hero::default()
+    }
+    .html();
+    let rows: String = file_facts(&detail, captions)
+        .iter()
+        .map(|(k, v)| format!("<tr><td>{k}</td><td>{v}</td></tr>"))
         .collect();
+    let file = format!(
+        "<details class=\"file\"><summary>File details</summary><table class=\"facts-table\">{rows}</table></details>"
+    );
     let og = item_og_meta(
         &request_base_url(&state, &headers, https.is_some()),
         &format!("/item/{id}"),
         &detail,
         &state.friendly_name,
     );
-    let head = page_head(&xml_escape(&tab_title(&detail)), &format!("{PLAYER_STYLE}{og}"));
-    // Same home icon as the browse pages, plus a jump to the item's section.
-    let top_nav = {
-        let (section_id, section_name) = match detail.kind {
-            media_db::MediaKind::Movies => ("mv", "Movies"),
-            media_db::MediaKind::Tv => ("tv", "TV Shows"),
-            media_db::MediaKind::Music => ("mu", "Music"),
-        };
-        format!("<a href=\"/\" class=\"home\" title=\"Home\" aria-label=\"Home\">⌂</a> · <a href=\"/browse/{section_id}\">{section_name}</a>")
-    };
-    let html = if detail.kind == media_db::MediaKind::Music {
+    let head = page_head(&xml_escape(&tab_title(&detail)), &og);
+    let html = if music {
         // The player lives on the detail page itself, and the next track
         // is swapped in place when one ends (see PLAYER_SCRIPT): the
         // regions marked data-swap are replaced, the <audio> stays.
@@ -3792,32 +3287,35 @@ async fn item_page(
         };
         let next_id = next.as_ref().map(|n| n.file_id.to_string()).unwrap_or_default();
         format!(
-            "{head}<body class=\"detail\">\
-             <p id=\"top\" data-swap>{top_nav}</p>\
-             <div id=\"above\" data-swap>{art}<h1 style=\"margin-bottom:.2em\">{heading_html}</h1>\
-             {subtitle_html}{plot}</div>\
-             <div style=\"overflow:hidden\">\
-             <audio id=\"player\" controls preload=\"metadata\" data-id=\"{id}\" data-next=\"{next_id}\" \
-              style=\"display:block;width:100%\">\
+            "{head}<body>{bar}<div id=\"above\" data-swap>{hero}</div>\
+             <main><div class=\"deck\">\
+             <audio id=\"player\" controls preload=\"metadata\" data-id=\"{id}\" data-next=\"{next_id}\">\
              <source src=\"/media/{id}\" type=\"{mime}\"></audio>\
-             <p class=\"controls\" style=\"color:#666;font-size:.9em;margin:.4em 0\">\
-             <label><input type=\"checkbox\" id=\"autonext\" checked> Auto-play next song</label>\
+             <p class=\"controls\"><label><input type=\"checkbox\" id=\"autonext\" checked> Auto-play next song</label>\
              <span id=\"next-note\" data-swap>{next_note}</span>\
-             <small id=\"direct\" data-swap><a href=\"/media/{id}\">direct stream</a></small></p>\
-             <p id=\"resume\" style=\"color:#393;font-size:.9em\"></p></div>\
-             <div id=\"below\" data-swap><table style=\"border-collapse:collapse\">{rows}</table>{nav}</div>\
-             {PLAYER_SCRIPT}{PAGE_CLOSE}",
+             <span id=\"direct\" data-swap><a href=\"/media/{id}\">Direct stream</a></span></p>\
+             <p id=\"resume\"></p></div>\
+             <div id=\"below\" data-swap>{nav}{file}</div></main>{PLAYER_SCRIPT}{PAGE_CLOSE}",
             mime = xml_escape(&detail.mime)
         )
     } else {
-        format!(
-            "{head}<body class=\"detail\">{chip}\
-             <p>{top_nav}</p>{art}<h1 style=\"margin-bottom:.2em\">{heading_html}</h1>\
-             {subtitle_html}{plot}{play_links}{seen_line}\
-             <table style=\"border-collapse:collapse\">{rows}</table>{nav}{watch_script}{PAGE_CLOSE}",
-            chip = crate::watch::chip_html(profile.as_ref()),
-            watch_script = if seen_line.is_empty() { "" } else { crate::watch::WATCH_SCRIPT }
-        )
+        let warning = unplayable(&headers, &detail)
+            .map(|(what, browser)| {
+                format!(
+                    "<p class=\"warn\">This is {what}, which {browser} likely cannot play — it may download \
+                     the entire file without ever starting. Use the direct stream link in VLC instead.</p>"
+                )
+            })
+            .unwrap_or_default();
+        let states = profile.as_ref().map(|p| crate::watch::states_for(&state, p, franchise.iter()));
+        let others: String = franchise.iter().map(|f| ui::film_tile(f, states.as_ref())).collect();
+        let collection = detail.collection.clone().unwrap_or_default();
+        let all = format!("/browse/{}", ObjectId::MoviesFranchise(collection.clone()).to_id());
+        let body = format!(
+            "{hero}<main>{warning}{nav}{}{file}</main>",
+            ui::strip(&collection, Some(&all), &others)
+        );
+        format!("{head}<body>{bar}{body}{}{PAGE_CLOSE}", scripts_for(&body))
     };
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
 }
