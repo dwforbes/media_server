@@ -167,7 +167,7 @@ pub fn detail_key(d: &media_db::queries::files::ItemDetail) -> Option<String> {
     key(d.kind, d.file_id, d.series.as_deref(), d.season, d.episode, &d.title, d.year)
 }
 
-fn now() -> i64 {
+pub fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

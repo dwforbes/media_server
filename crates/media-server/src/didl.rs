@@ -93,6 +93,9 @@ fn render_item(out: &mut String, id: &str, parent: &str, item: &BrowseItem, base
             xml_escape(series)
         ));
     }
+    if let Some(season) = item.season {
+        out.push_str(&format!("<upnp:episodeSeason>{season}</upnp:episodeSeason>"));
+    }
     if let Some(episode) = item.episode {
         out.push_str(&format!(
             "<upnp:episodeNumber>{episode}</upnp:episodeNumber>"
@@ -272,6 +275,16 @@ mod tests {
         }
         assert!(!xml.contains("bitsPerSample"), "an unknown figure is left out");
         assert_eq!(undeclared(&xml), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_episode_says_which_season_it_is_in() {
+        let mut item = BrowseItem::new(7, MediaKind::Tv, "Pilot".into(), "video/mp4".into(), 9);
+        item.series = Some("Show".into());
+        (item.season, item.episode) = (Some(0), Some(3)); // season 0 is Specials, not unknown
+        let xml = didl(item);
+        assert!(xml.contains("<upnp:episodeSeason>0</upnp:episodeSeason><upnp:episodeNumber>3</upnp:episodeNumber>"), "{xml}");
+        assert!(!didl(movie()).contains("episodeSeason"));
     }
 
     #[test]

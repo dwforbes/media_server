@@ -309,7 +309,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/profiles/add", post(crate::watch::add))
         .route("/profiles/delete", post(crate::watch::delete))
         .route("/profiles/leave", post(crate::watch::leave))
-        .route("/api/watch", post(crate::watch::api_watch))
+        .route("/api/watch", get(crate::watch::api_watch_state).post(crate::watch::api_watch))
         .route("/api/seen", post(crate::watch::api_seen))
         .route("/api/dismiss", post(crate::watch::api_dismiss))
         .route("/api/forget", post(crate::watch::api_forget))

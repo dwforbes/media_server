@@ -619,6 +619,112 @@ pub async fn api_watch(State(state): State<Arc<AppState>>, headers: HeaderMap, b
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// One program in a profile's state, as GET /api/watch gives it. Times
+/// are seconds, as the reports take them.
+#[derive(serde::Serialize)]
+struct ProgramState<'a> {
+    /// Every file that is this program, by the ids the catalog lists
+    /// them under now: another system may hold any of its copies.
+    items: &'a [i64],
+    kind: &'static str,
+    title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    year: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    series: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    season: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    episode: Option<i64>,
+    /// 0 when there is nothing to resume.
+    position: f64,
+    duration: Option<f64>,
+    seen: bool,
+    dismissed: bool,
+    updated_at: i64,
+}
+
+/// Every program in the catalog by the key its watch rows go by, with
+/// the ids of all its copies.
+type Programs = HashMap<String, (BrowseItem, Vec<i64>)>;
+
+fn programs(items: impl Iterator<Item = BrowseItem>) -> Programs {
+    let mut out = Programs::new();
+    for item in items {
+        let Some(key) = profiles::item_key(&item) else { continue };
+        let ids: Vec<i64> = std::iter::once(item.file_id).chain(item.renditions.iter().map(|r| r.file_id)).collect();
+        out.entry(key).or_insert_with(|| (item, Vec::new())).1.extend(ids);
+    }
+    out
+}
+
+/// A profile's rows with the programs they are about. A row whose program
+/// has left the library has nothing to be matched to, and is passed over.
+fn program_states<'a>(rows: &[WatchRow], programs: &'a Programs) -> Vec<ProgramState<'a>> {
+    rows.iter()
+        .filter_map(|row| {
+            let (item, ids) = programs.get(&row.key)?;
+            Some(ProgramState {
+                items: ids,
+                kind: item.kind.as_str(),
+                title: &item.title,
+                year: item.year,
+                series: item.series.as_deref(),
+                season: item.season,
+                episode: item.episode,
+                position: row.position_ms as f64 / 1000.0,
+                duration: row.duration_ms.map(|d| d as f64 / 1000.0),
+                seen: row.watched,
+                dismissed: row.dismissed,
+                updated_at: row.updated_at,
+            })
+        })
+        .collect()
+}
+
+#[derive(serde::Deserialize)]
+pub struct StateQuery {
+    #[serde(default)]
+    profile: Option<i64>,
+}
+
+/// GET /api/watch — every profile (or the one asked for) with all it has
+/// watched, latest first, for another system to keep in step with. Always
+/// the whole state: forgetting a position deletes its row, so a list of
+/// changes could not say so. `now` is this server's clock, which
+/// `updated_at` is by.
+pub async fn api_watch_state(State(state): State<Arc<AppState>>, Query(q): Query<StateQuery>) -> Response {
+    let catalog = {
+        let conn = state.db.lock().await;
+        media_db::queries::movies::all_movies(&conn)
+            .and_then(|films| Ok(programs(films.into_iter().chain(tv::all_episodes(&conn)?))))
+    };
+    let answer = catalog.and_then(|programs| {
+        let conn = store(&state);
+        let mut people = Vec::new();
+        for p in profiles::list(&conn)? {
+            if q.profile.is_none_or(|id| id == p.id) {
+                let rows = profiles::recent(&conn, p.id, i64::MAX as usize)?;
+                people.push(serde_json::json!({
+                    "id": p.id, "name": p.name, "watch": program_states(&rows, &programs)
+                }));
+            }
+        }
+        Ok(serde_json::json!({ "now": profiles::now(), "profiles": people }))
+    });
+    match answer {
+        Ok(json) => (
+            [(header::CONTENT_TYPE, "application/json; charset=utf-8"), (header::CACHE_CONTROL, "no-store")],
+            json.to_string(),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::warn!("listing watch state: {err:#}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct SeenReport {
     id: i64,
@@ -1023,6 +1129,23 @@ mod tests {
         // Everything after the latest is seen: nothing to offer.
         let rows: States = [row("tv|show|1|2", true, 0, 20), row("tv|show|2|1", true, 0, 5)].into();
         assert!(up_next(&eps, &rows).is_none());
+    }
+
+    #[test]
+    fn program_states_name_every_copy_and_skip_what_has_gone() {
+        // The same episode twice (two files), and one never watched.
+        let mut copy = ep(9, 1, 1);
+        copy.series = Some("SHOW".into());
+        let programs = programs(vec![ep(1, 1, 1), copy, ep(2, 1, 2)].into_iter());
+        let rows = [row("tv|show|1|1", false, 90_500, 20).1, row("tv|gone|1|1", true, 0, 10).1];
+        let states = serde_json::to_value(program_states(&rows, &programs)).unwrap();
+        assert_eq!(
+            states,
+            serde_json::json!([{
+                "items": [1, 9], "kind": "tv", "title": "Ep 1", "series": "Show", "season": 1, "episode": 1,
+                "position": 90.5, "duration": 940.0, "seen": false, "dismissed": false, "updated_at": 20
+            }])
+        );
     }
 
     #[test]

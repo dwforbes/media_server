@@ -195,6 +195,7 @@ judge whether it can play it, without opening the file:
 
 | Where | What | Example |
 |---|---|---|
+| `<upnp:seriesTitle>`, `<upnp:episodeSeason>`, `<upnp:episodeNumber>` | where an episode belongs; season 0 is Specials | `The Sopranos`, `2`, `1` |
 | `<dc:language>` | audio languages of the best rendition, one element each (BCP 47) | `en` |
 | `<xbmc:uniqueidentifier>` | IMDb id: a movie's, an episode's own, or on a series container the series' | `tt0113277` |
 | `res@sampleFrequency`, `@nrAudioChannels`, `@bitsPerSample` | first audio track; bits for lossless only | `48000`, `6`, `24` |
@@ -750,6 +751,11 @@ at the cap), and the writes (position reports, seen ticks, adding a profile) pas
 a token bucket per claimed profile (60 in hand, one back every 2 s) under a
 global one (600, ten a second); past that the answer is 429 and the state is
 simply not written.
+
+Another system on the network can share the same record: `GET /api/watch` gives every
+profile's watch state as JSON, whole each time, and it reports back through the same
+addresses the player here uses, naming the profile in the `Cookie` header.
+[docs/gateway.md](docs/gateway.md) is the full description, written for the IPTV gateway.
 
 State lives in `profiles.db` beside the catalog, owned by the server (the
 scanner stays the catalog's only writer). Rows key on the program, not the
