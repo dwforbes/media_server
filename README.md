@@ -253,6 +253,16 @@ response). If the server disappears it sends one `byebye` and falls silent until
 server returns; it can never advertise a dead server. Multiple announcers are
 harmless — clients deduplicate by device UUID.
 
+On networks the server isn't on, the announced `LOCATION` is the announcer's own
+address: it serves a copy of `device.xml` on TCP port 8201 (`--relay-port`), whose URLs
+all point at the server. Some clients silently discard a device whose `LOCATION` is not
+on the subnet they heard it from — anything built on the ohNet library does, which
+includes **Infuse** — so relaying the server's address as is left it invisible to them.
+Only that one document comes from the announcer; browsing and streaming go straight to
+the server. If a firewall on the announcer's host blocks the port, no client on that
+network will find the server. (The server's own announcements always carry
+`advertise_ip`, on every interface, so a second network is a job for an announcer.)
+
 Deployment: `deploy/media-announcer.service` for Linux (systemd). On macOS, run it
 as a **root LaunchDaemon** (`/Library/LaunchDaemons/`) with the binary and config
 copied to the internal disk (e.g. `/usr/local/bin`, `/etc/mediaserver/`): user-session
@@ -903,7 +913,8 @@ anything that can reach it). The controls that follow from that:
 - **SSDP.** M-SEARCH is answered only for sources on a directly attached network (so a
   forged source cannot use the responder as an amplifier) and within a reply budget
   (25/s, bursts of 100); the announcer also validates the UUID it relays and caps the
-  device.xml it reads.
+  device.xml it reads. Its own port serves that one document and nothing else, with
+  each exchange bounded in size and time.
 - **Services.** The systemd units in `deploy/` run as an unprivileged user with
   `ProtectSystem=strict`, no capabilities, a syscall allow-list, no device or kernel
   access, and a memory ceiling. Re-copy them after pulling this change. Run
