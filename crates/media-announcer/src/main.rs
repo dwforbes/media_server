@@ -50,6 +50,10 @@ struct Args {
     /// on networks the server itself is not on.
     #[arg(long, default_value_t = 8201)]
     relay_port: u16,
+    /// Append the log to this file instead of printing it, for a host
+    /// that keeps no output of background programs (Windows).
+    #[arg(long)]
+    log_file: Option<PathBuf>,
 }
 
 /// The healthy server, as its device.xml described it.
@@ -127,12 +131,22 @@ fn local_networks() -> Vec<(Ipv4Addr, Ipv4Addr)> {
         .map(|ifs| {
             ifs.into_iter()
                 .filter_map(|i| match i.addr {
-                    if_addrs::IfAddr::V4(a) => Some((a.ip, a.netmask)),
+                    if_addrs::IfAddr::V4(a) => Some((a.ip, netmask(a.prefixlen)?)),
                     _ => None,
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The mask for a prefix length. The library's own `netmask` is a guess
+/// on Windows, and 0.0.0.0 when it finds nothing to go by: a network that
+/// every address is on. None for that, and for any length that can't be.
+fn netmask(prefix_len: u8) -> Option<Ipv4Addr> {
+    match prefix_len {
+        1..=32 => Some(Ipv4Addr::from(u32::MAX << (32 - prefix_len))),
+        _ => None,
+    }
 }
 
 fn on_link(nets: &[(Ipv4Addr, Ipv4Addr)], src: IpAddr) -> bool {
@@ -349,6 +363,9 @@ fn check_health(client: &reqwest::blocking::Client, location: &str, origin: &str
     }
 }
 
+/// How often the responder looks for networks it has not joined yet.
+const REJOIN: Duration = Duration::from_secs(30);
+
 /// Answer M-SEARCH while the server is healthy.
 fn responder_thread(state: State, locations: Locations) {
     let make = || -> Result<UdpSocket> {
@@ -358,10 +375,7 @@ fn responder_thread(state: State, locations: Locations) {
         socket.set_reuse_port(true)?;
         socket.bind(&"0.0.0.0:1900".parse::<SocketAddr>().unwrap().into())?;
         let socket: UdpSocket = socket.into();
-        let group = Ipv4Addr::new(239, 255, 255, 250);
-        for (iface, _) in announce_networks() {
-            let _ = socket.join_multicast_v4(&group, &iface);
-        }
+        socket.set_read_timeout(Some(REJOIN))?;
         Ok(socket)
     };
     let socket = match make() {
@@ -376,7 +390,18 @@ fn responder_thread(state: State, locations: Locations) {
     let mut tokens = 100.0_f64;
     let mut last = Instant::now();
     let mut buf = [0u8; 2048];
+    let mut joined: Option<Instant> = None;
     loop {
+        // Again and again, not once: started at boot, this can be running
+        // before any network is up, and one that drops out and returns
+        // comes back without its membership. Joining twice is refused,
+        // harmlessly.
+        if joined.is_none_or(|at| at.elapsed() >= REJOIN) {
+            for (iface, _) in announce_networks() {
+                let _ = socket.join_multicast_v4(&Ipv4Addr::new(239, 255, 255, 250), &iface);
+            }
+            joined = Some(Instant::now());
+        }
         let (len, src) = match socket.recv_from(&mut buf) {
             Ok(x) => x,
             Err(_) => {
@@ -426,13 +451,25 @@ fn responder_thread(state: State, locations: Locations) {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
-        )
-        .init();
     let args = Args::parse();
+    let log = tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+    );
+    let Some(path) = &args.log_file else {
+        log.init();
+        return run(&args);
+    };
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    log.with_ansi(false).with_writer(Mutex::new(file)).init();
+    // What stops it belongs in the log too: nobody sees it printed.
+    run(&args).inspect_err(|err| tracing::error!("{err:#}"))
+}
+
+fn run(args: &Args) -> Result<()> {
     let cfg: ServerConfig = toml::from_str(
         &std::fs::read_to_string(&args.config)
             .with_context(|| format!("reading {}", args.config.display()))?,
@@ -529,6 +566,20 @@ mod tests {
         assert_eq!(l.on_network(other), "http://172.17.1.2:8201/device.xml");
         // Nothing to serve it from: the server's address is all there is.
         assert_eq!(locations(None).on_network(other), "http://192.168.0.10:8200/device.xml");
+    }
+
+    #[test]
+    fn no_network_holds_every_address() {
+        assert_eq!(netmask(16), Some(Ipv4Addr::new(255, 255, 0, 0)));
+        assert_eq!(netmask(23), Some(Ipv4Addr::new(255, 255, 254, 0)));
+        assert_eq!(netmask(32), Some(Ipv4Addr::BROADCAST));
+        assert_eq!((netmask(0), netmask(33)), (None, None));
+        // What the system reports here agrees, whichever way it is read.
+        for i in if_addrs::get_if_addrs().unwrap() {
+            if let (false, if_addrs::IfAddr::V4(a)) = (cfg!(windows), i.addr) {
+                assert_eq!(netmask(a.prefixlen), Some(a.netmask));
+            }
+        }
     }
 
     #[test]

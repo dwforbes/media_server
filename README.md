@@ -26,7 +26,7 @@ crates/media-title     inspect/neutralize embedded container titles (see below)
 crates/media-announcer SSDP relay beacon for other network segments (see below)
 media-scanner.example.toml   example configs — copy to media-scanner.toml /
 media-server.example.toml    media-server.toml (gitignored) and edit
-deploy/                systemd units for scanner, server, and announcer
+deploy/                systemd units; install and update scripts for the announcer on macOS and Windows
 ```
 
 ## Build & run
@@ -298,6 +298,23 @@ the binary should be ad-hoc signed with a stable identifier
 (`codesign -s - -i com.mediaserver.announcer --force <binary>`) — re-sign after
 rebuilds. The announcer needs no privileges, no state, and no database — just the
 config and the network.
+
+On **Windows** (10 or later, 64-bit), it runs as a scheduled task from boot, with nobody
+signed in. `deploy/build-windows-announcer.sh` builds it on the Mac, into
+`target/windows-announcer/` together with its installer. Copy that folder to the Windows
+box and, in PowerShell opened as administrator, in that folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install-windows-announcer.ps1 -Server 192.168.0.10
+```
+
+`-Server` is the media server's address. The installer copies the program to
+`C:\Program Files\MediaServer`, opens UDP 1900 and TCP 8201 in Windows Firewall to devices
+on the same network, starts the task, and says whether it reached the server. To update,
+copy the new folder over and run it again without `-Server`; `-Uninstall` removes all of
+it. The log is `C:\ProgramData\MediaServer\media-announcer.log`. With Rust on the Windows
+box, running the script from a clone of the repo builds the program there instead. A PC
+that sleeps announces nothing until it wakes.
 
 ## How the pieces cooperate
 
