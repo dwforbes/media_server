@@ -32,7 +32,7 @@ fn didl_duration(ms: i64) -> String {
     )
 }
 
-fn item_class(kind: MediaKind) -> &'static str {
+pub fn item_class(kind: MediaKind) -> &'static str {
     match kind {
         MediaKind::Movies => "object.item.videoItem.movie",
         MediaKind::Tv => "object.item.videoItem",

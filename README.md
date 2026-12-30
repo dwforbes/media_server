@@ -78,8 +78,11 @@ link to the same words over everything. Terms are matched case-insensitively (al
 match) against title, series, artist, album, genre, director, and year, and results
 can be taken as a playlist. The same engine backs UPnP **ContentDirectory Search**,
 so capable clients (BubbleUPnP, many TVs) can search the server directly:
-`SearchCriteria` clauses with `contains` become terms, `upnp:class` constraints
-filter audio vs video, `*` matches everything, and paging is honoured.
+`SearchCriteria` clauses with `contains` become terms, an `upnp:class` constraint keeps
+that class and those derived from it (films are `object.item.videoItem.movie`, episodes
+plain `object.item.videoItem`), and `*` matches everything. An answer holds 500 items at
+most; `TotalMatches` is the real count and `StartingIndex` pages to the end, by title. No
+other order is offered: `GetSortCapabilities` is empty and `SortCriteria` is ignored.
 
 **Recently Added** lists the newest catalogued items per type (`recent_count` in
 `media-server.toml`, default 25), by the time the file entered the catalog — not its

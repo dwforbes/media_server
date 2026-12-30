@@ -409,8 +409,9 @@ async fn device_xml(State(state): State<Arc<AppState>>) -> Response {
     ))
 }
 
-/// Cap on search results, so a one-letter query can't build an unbounded
-/// page or DIDL document.
+/// The most search results in one answer, so a one-letter query can't
+/// build an unbounded page or DIDL document. The number of matches given
+/// with them is always the whole one, and Search pages to the end.
 const SEARCH_LIMIT: usize = 500;
 
 #[derive(serde::Deserialize)]
@@ -425,23 +426,16 @@ struct SearchQuery {
     scope: String,
 }
 
-/// Which media kinds a UPnP upnp:class constraint admits.
-#[derive(Clone, Copy, PartialEq)]
-enum ClassFilter {
-    Any,
-    Video,
-    Audio,
-    /// A class we hold nothing of (images, container-only searches).
-    Nothing,
-}
-
-fn class_allows(filter: ClassFilter, kind: media_db::MediaKind) -> bool {
-    match filter {
-        ClassFilter::Any => true,
-        ClassFilter::Video => kind != media_db::MediaKind::Music,
-        ClassFilter::Audio => kind == media_db::MediaKind::Music,
-        ClassFilter::Nothing => false,
-    }
+/// Whether a kind's items are of any of the classes a search names, or of
+/// one derived from them. None named admits everything. Part of a name
+/// ("videoItem", as `contains` clauses have it) matches anywhere.
+fn class_allows(classes: &[String], kind: media_db::MediaKind) -> bool {
+    let ours = didl::item_class(kind);
+    classes.is_empty()
+        || classes.iter().any(|class| match ours.strip_prefix(class.as_str()) {
+            Some(rest) => rest.is_empty() || rest.starts_with('.'),
+            None => !class.starts_with("object") && ours.contains(class.as_str()),
+        })
 }
 
 /// Everything a search term is matched against.
@@ -469,11 +463,13 @@ fn search_haystack(item: &media_db::BrowseItem) -> String {
 /// Items anywhere under `scope` matching every term (AND, case-insensitive
 /// substrings). Reuses the playlist flatten, so any node of the virtual
 /// tree — a genre, a series, a decade, the root — can be a search scope.
+/// All of them, by title and then id: the same order every time, for
+/// answers that hold only some.
 fn search_scope(
     conn: &Connection,
     scope: &ObjectId,
     terms: &[String],
-    class: ClassFilter,
+    classes: &[String],
     recent_count: usize,
 ) -> anyhow::Result<Vec<media_db::BrowseItem>> {
     let mut seen = std::collections::HashSet::new();
@@ -481,7 +477,7 @@ fn search_scope(
     flatten_items(conn, scope, recent_count, 5, &mut seen, &mut all)?;
     let mut hits: Vec<media_db::BrowseItem> = all
         .into_iter()
-        .filter(|i| class_allows(class, i.kind))
+        .filter(|i| class_allows(classes, i.kind))
         .filter(|i| {
             let hay = search_haystack(i);
             terms.iter().all(|t| hay.contains(t.as_str()))
@@ -491,8 +487,7 @@ fn search_scope(
             i
         })
         .collect();
-    hits.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
-    hits.truncate(SEARCH_LIMIT);
+    hits.sort_by_cached_key(|i| (i.title.to_lowercase(), i.file_id));
     Ok(hits)
 }
 
@@ -512,19 +507,17 @@ fn query_terms(q: &str) -> Vec<String> {
     limit_terms(q.split_whitespace().map(|t| t.to_lowercase()).collect())
 }
 
-/// Extract terms and a class constraint from a ContentDirectory
+/// Extract terms and class constraints from a ContentDirectory
 /// SearchCriteria expression. The full grammar is a boolean expression
 /// language; clients in practice send `dc:title contains "x"` clauses
 /// optionally ANDed with an `upnp:class` constraint. Quoted operands
-/// become search terms, upnp:class operands become the class filter, and
-/// anything else is ignored — widening results rather than failing.
-fn parse_search_criteria(criteria: &str) -> (Vec<String>, ClassFilter) {
+/// become search terms, upnp:class operands the classes any of which will
+/// do, each with those derived from it whatever the operator, and anything
+/// else is ignored — widening results rather than failing.
+fn parse_search_criteria(criteria: &str) -> (Vec<String>, Vec<String>) {
     let text = criteria.trim();
-    if text.is_empty() || text == "*" {
-        return (Vec::new(), ClassFilter::Any);
-    }
     let mut terms = Vec::new();
-    let mut class = ClassFilter::Any;
+    let mut classes = Vec::new();
     let mut cursor = 0usize;
     let mut last_end = 0usize;
     while let Some(rel) = text[cursor..].find('"') {
@@ -533,23 +526,17 @@ fn parse_search_criteria(criteria: &str) -> (Vec<String>, ClassFilter) {
         let end = start + 1 + end_rel;
         let literal = &text[start + 1..end];
         let preceding = &text[last_end..start];
-        if preceding.contains("upnp:class") {
-            class = if literal.contains("audioItem") {
-                ClassFilter::Audio
-            } else if literal.contains("videoItem") {
-                ClassFilter::Video
-            } else if literal.contains("imageItem") || literal.contains("container") {
-                ClassFilter::Nothing
-            } else {
-                ClassFilter::Any
-            };
-        } else if !literal.is_empty() && literal != "*" {
+        if literal.is_empty() || literal == "*" {
+            // Anything will do.
+        } else if preceding.contains("upnp:class") {
+            classes.push(literal.to_string());
+        } else {
             terms.push(literal.to_lowercase());
         }
         last_end = end + 1;
         cursor = end + 1;
     }
-    (limit_terms(terms), class)
+    (limit_terms(terms), limit_terms(classes))
 }
 
 /// Whether a child is worth walking when flattening its parent. A section
@@ -743,16 +730,19 @@ async fn search_page(
     let hits = if terms.is_empty() {
         Ok(Vec::new())
     } else {
-        search_scope(&conn, &scope, &terms, ClassFilter::Any, state.recent_count)
+        search_scope(&conn, &scope, &terms, &[], state.recent_count)
     };
     drop(conn);
-    let hits = match hits {
+    let mut hits = match hits {
         Ok(h) => h,
         Err(err) => {
             tracing::warn!("search {:?} in {scope_id}: {err:#}", q.q);
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+
+    let total = hits.len();
+    hits.truncate(SEARCH_LIMIT);
 
     let states = profile.as_ref().map(|p| crate::watch::states_for(&state, p, hits.iter()));
     // Films as posters, then episodes and songs as rows.
@@ -778,15 +768,14 @@ async fn search_page(
     } else if hits.is_empty() {
         format!("No matches in {}.", xml_escape(&scope_title))
     } else {
-        let capped = if hits.len() == SEARCH_LIMIT {
-            " (showing the first 500)"
+        let capped = if hits.len() < total {
+            format!(" (showing the first {})", hits.len())
         } else {
-            ""
+            String::new()
         };
         format!(
-            "{} match{} in {}{capped}",
-            hits.len(),
-            if hits.len() == 1 { "" } else { "es" },
+            "{total} match{} in {}{capped}",
+            if total == 1 { "" } else { "es" },
             xml_escape(&scope_title)
         )
     };
@@ -832,7 +821,7 @@ pub(crate) fn scripts_for(body: &str) -> String {
     format!("{cards}{}", if watch { crate::watch::WATCH_SCRIPT } else { "" })
 }
 
-/// The same search results as an M3U.
+/// The search results the page shows, as an M3U.
 async fn search_playlist(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SearchQuery>,
@@ -849,10 +838,10 @@ async fn search_playlist(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let conn = state.db.lock().await;
-    let hits = search_scope(&conn, &scope, &terms, ClassFilter::Any, state.recent_count);
+    let hits = search_scope(&conn, &scope, &terms, &[], state.recent_count);
     drop(conn);
     match hits {
-        Ok(entries) => render_m3u(&base, &entries),
+        Ok(entries) => render_m3u(&base, &entries[..entries.len().min(SEARCH_LIMIT)]),
         Err(err) => {
             tracing::warn!("search playlist: {err:#}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -3377,6 +3366,14 @@ async fn cds_control(
     }
 }
 
+/// Which of `total` entries to answer a request for `count` from `start`
+/// with; a count of 0 asks for all there are.
+fn page_range(start: usize, count: usize, total: usize) -> std::ops::Range<usize> {
+    let start = start.min(total);
+    let end = if count == 0 { total } else { start.saturating_add(count).min(total) };
+    start..end
+}
+
 async fn browse(state: &AppState, body: &str, update_id: u32) -> Response {
     let object_id = soap::param(body, "ObjectID").unwrap_or_else(|| "0".into());
     let browse_flag =
@@ -3404,15 +3401,8 @@ async fn browse(state: &AppState, body: &str, update_id: u32) -> Response {
     } else {
         match tree::browse_children(&conn, &oid, state.recent_count) {
             Ok(entries) => {
-                let total = entries.len();
-                let end = if requested_count == 0 {
-                    total
-                } else {
-                    starting_index.saturating_add(requested_count).min(total)
-                };
-                let start = starting_index.min(total);
-                let page = &entries[start..end.max(start)];
-                (didl::render(page, &state.base_url), page.len(), total)
+                let page = &entries[page_range(starting_index, requested_count, entries.len())];
+                (didl::render(page, &state.base_url), page.len(), entries.len())
             }
             Err(err) => {
                 tracing::warn!("Browse {object_id:?} failed: {err:#}");
@@ -3436,7 +3426,8 @@ async fn browse(state: &AppState, body: &str, update_id: u32) -> Response {
 
 /// ContentDirectory Search: the same scoped search the web UI uses,
 /// rendered as DIDL. Clients search within a container id, so the scope
-/// is any node of the virtual tree.
+/// is any node of the virtual tree. An answer holds SEARCH_LIMIT items at
+/// most, however many are asked for; TotalMatches says how many there are.
 async fn search_action(state: &AppState, body: &str, update_id: u32) -> Response {
     let container_id = soap::param(body, "ContainerID").unwrap_or_else(|| "0".into());
     let criteria = soap::param(body, "SearchCriteria").unwrap_or_default();
@@ -3450,12 +3441,12 @@ async fn search_action(state: &AppState, body: &str, update_id: u32) -> Response
     let Some(scope) = ObjectId::parse(&container_id) else {
         return soap_fault(701, "No such object");
     };
-    let (terms, class) = parse_search_criteria(&criteria);
+    let (terms, classes) = parse_search_criteria(&criteria);
 
     let conn = state.db.lock().await;
-    let found = search_scope(&conn, &scope, &terms, class, state.recent_count);
+    let found = search_scope(&conn, &scope, &terms, &classes, state.recent_count);
     drop(conn);
-    let found = match found {
+    let mut found = match found {
         Ok(f) => f,
         Err(err) => {
             tracing::warn!("Search {criteria:?} in {container_id}: {err:#}");
@@ -3464,13 +3455,8 @@ async fn search_action(state: &AppState, body: &str, update_id: u32) -> Response
     };
 
     let total = found.len();
-    let end = if requested_count == 0 {
-        total
-    } else {
-        starting_index.saturating_add(requested_count).min(total)
-    };
-    let start = starting_index.min(total);
-    let page: Vec<media_db::BrowseItem> = found[start..end.max(start)].to_vec();
+    let mut page: Vec<_> = found.drain(page_range(starting_index, requested_count, total)).collect();
+    page.truncate(SEARCH_LIMIT);
     let returned = page.len();
     let didl_xml = didl::render(&tree::entries_for(&scope, page), &state.base_url);
 
@@ -3797,5 +3783,173 @@ mod tests {
         assert!(cut.ends_with('…'));
         assert!(cut.chars().count() <= 31);
         assert!(!cut.trim_end_matches('…').ends_with(' '));
+    }
+
+    const EPISODES: usize = 530;
+    const FILMS: usize = 60;
+    const SONGS: usize = 40;
+
+    /// A server over a library of its own, bigger than one search answer:
+    /// the episodes all in one folder, the songs all of one name.
+    fn big_library(dir: &std::path::Path) -> Arc<AppState> {
+        use media_db::MediaKind::*;
+        let db_path = dir.join("media.db");
+        let conn = media_db::open_rw(&db_path).unwrap();
+        let kinds = [("/tv", Tv), ("/films", Movies), ("/music", Music)].map(|(path, kind)| (path.to_string(), kind));
+        let roots = files::sync_roots(&conn, &kinds).unwrap();
+        let add = |kind: media_db::MediaKind, name: String| {
+            let root = roots.iter().find(|r| r.kind == kind).unwrap();
+            let id = files::upsert_pending(&conn, root.id, &name, 1, 1, kind, "video/mp4").unwrap();
+            files::mark_ready(&conn, id).unwrap();
+            id
+        };
+        conn.execute_batch("BEGIN").unwrap();
+        for n in 0..EPISODES {
+            conn.execute(
+                "INSERT INTO tv_episodes(file_id, series, season, episode, title) VALUES (?1, 'Long Runner', ?2, ?3, 'Pilot')",
+                [add(Tv, format!("e{n}.mp4")), (n / 50 + 1) as i64, (n % 50 + 1) as i64],
+            )
+            .unwrap();
+        }
+        for n in 0..FILMS {
+            let id = add(Movies, format!("f{n}.mp4"));
+            conn.execute("INSERT INTO movies(file_id, title, sort_title, year) VALUES (?1, 'Remake', 'Remake', ?2)", [id, 1950 + n as i64])
+                .unwrap();
+        }
+        for n in 0..SONGS {
+            let id = add(Music, format!("s{n}.mp3"));
+            conn.execute("INSERT INTO music_tracks(file_id, title, artist, album) VALUES (?1, 'Untitled', 'Band', 'Album')", [id])
+                .unwrap();
+        }
+        conn.execute_batch("COMMIT").unwrap();
+        Arc::new(AppState {
+            db: tokio::sync::Mutex::new(conn),
+            profiles: std::sync::Mutex::new(crate::profiles::open(&db_path).unwrap()),
+            update_id: AtomicU32::new(1),
+            counts: Default::default(),
+            uuid: String::new(),
+            friendly_name: "Test".into(),
+            base_url: "http://127.0.0.1".into(),
+            icon: Default::default(),
+            recent_count: 25,
+            continue_count: 25,
+            max_profiles: 1,
+            write_limit: Default::default(),
+            ffmpeg: String::new(),
+            ffprobe: String::new(),
+            vtt_cache: dir.to_path_buf(),
+            probes: Arc::new(tokio::sync::Semaphore::new(1)),
+            tls: None,
+            subs_inflight: Default::default(),
+            events: Default::default(),
+        })
+    }
+
+    /// One Search or Browse as a client sends it: the ids in the answer,
+    /// which NumberReturned must agree with, and TotalMatches.
+    async fn ask(state: &Arc<AppState>, action: &str, container: &str, criteria: &str, start: usize, count: usize) -> (Vec<String>, usize) {
+        let body = format!(
+            "<s:Envelope xmlns:s=\"x\"><s:Body><u:{action} xmlns:u=\"y\"><ContainerID>{container}</ContainerID>\
+             <ObjectID>{container}</ObjectID><BrowseFlag>BrowseDirectChildren</BrowseFlag>\
+             <SearchCriteria>{}</SearchCriteria><StartingIndex>{start}</StartingIndex>\
+             <RequestedCount>{count}</RequestedCount></u:{action}></s:Body></s:Envelope>",
+            xml_escape(criteria)
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("soapaction", format!("\"{CDS_SERVICE}#{action}\"").parse().unwrap());
+        let answer = cds_control(State(state.clone()), headers, body).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let answer = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        let answer = std::str::from_utf8(&answer).unwrap();
+        let number = |name: &str| soap::param(answer, name).unwrap().parse::<usize>().unwrap();
+        let ids: Vec<String> = soap::param(answer, "Result")
+            .unwrap()
+            .split("<item id=\"")
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap().to_string())
+            .collect();
+        assert_eq!(ids.len(), number("NumberReturned"));
+        (ids, number("TotalMatches"))
+    }
+
+    /// Everything there is, a page at a time until one comes back empty.
+    async fn page_through(state: &Arc<AppState>, action: &str, container: &str, criteria: &str, count: usize) -> Vec<String> {
+        let mut all: Vec<String> = Vec::new();
+        loop {
+            let (ids, total) = ask(state, action, container, criteria, all.len(), count).await;
+            if ids.is_empty() {
+                assert_eq!(all.len(), total, "{action} {container} {criteria} by {count}");
+                let distinct: std::collections::HashSet<&String> = all.iter().collect();
+                assert_eq!(distinct.len(), total, "{action} {container} {criteria} by {count}: repeats");
+                return all;
+            }
+            all.extend(ids);
+        }
+    }
+
+    #[tokio::test]
+    async fn search_and_browse_page_to_the_end() {
+        const VIDEO: &str = "upnp:class derivedfrom \"object.item.videoItem\"";
+        let dir = std::env::temp_dir().join(format!("cds-paging-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = big_library(&dir);
+
+        // Whatever the page size, 0 and more than an answer holds included.
+        let by_hundred = page_through(&state, "Search", "0", VIDEO, 100).await;
+        assert_eq!(by_hundred.len(), EPISODES + FILMS);
+        for count in [0, 97, 500, 2000] {
+            assert_eq!(page_through(&state, "Search", "0", VIDEO, count).await, by_hundred, "by {count}");
+        }
+        assert_eq!(page_through(&state, "Search", "tv", VIDEO, 100).await.len(), EPISODES);
+        assert_eq!(page_through(&state, "Search", "0", "*", 200).await.len(), EPISODES + FILMS + SONGS);
+        assert_eq!(page_through(&state, "Search", "0", "dc:title contains \"untitled\"", 7).await.len(), SONGS);
+
+        let (first, total) = ask(&state, "Search", "0", VIDEO, 0, 0).await;
+        assert_eq!((first.len(), total), (SEARCH_LIMIT, EPISODES + FILMS));
+        assert_eq!(ask(&state, "Search", "0", VIDEO, 9999, 10).await, (vec![], EPISODES + FILMS));
+
+        // The web page shows as many, and says of how many.
+        let query = SearchQuery { q: "pilot".into(), scope: "tv".into() };
+        let page = search_page(State(state.clone()), HeaderMap::new(), Query(query)).await;
+        let page = axum::body::to_bytes(page.into_body(), usize::MAX).await.unwrap();
+        let page = String::from_utf8_lossy(&page);
+        assert!(page.contains("530 matches in TV Shows (showing the first 500)") || page.contains("530 matches in Series (showing the first 500)"));
+
+        // The episodes' folder, whole and in pages; Browse has no limit.
+        let folder = {
+            let conn = state.db.lock().await;
+            let root = files::roots_of_kind(&conn, media_db::MediaKind::Tv).unwrap()[0].id;
+            ObjectId::Dir { root_id: root, rel_dir: String::new() }.to_id()
+        };
+        let (whole, total) = ask(&state, "Browse", &folder, "", 0, 0).await;
+        assert_eq!((whole.len(), total), (EPISODES, EPISODES));
+        assert_eq!(page_through(&state, "Browse", &folder, "", 97).await, whole);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn search_keeps_to_the_class_asked_for() {
+        let dir = std::env::temp_dir().join(format!("cds-class-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = big_library(&dir);
+        for (criteria, matches) in [
+            ("upnp:class derivedfrom \"object.item.videoItem.movie\"", FILMS),
+            ("upnp:class = \"object.item.videoItem.movie\" and dc:title contains \"remake\"", FILMS),
+            ("upnp:class derivedfrom \"object.item.videoItem\"", FILMS + EPISODES),
+            ("upnp:class derivedfrom \"object.item.videoItem.videoBroadcast\"", 0),
+            ("upnp:class derivedfrom \"object.item.video\"", 0),
+            ("upnp:class contains \"videoItem\"", FILMS + EPISODES),
+            ("upnp:class derivedfrom \"object.item.audioItem\"", SONGS),
+            ("upnp:class derivedfrom \"object.item.imageItem\"", 0),
+            ("upnp:class derivedfrom \"object.container.album\"", 0),
+            ("upnp:class derivedfrom \"object.item\"", FILMS + EPISODES + SONGS),
+            (
+                "(upnp:class derivedfrom \"object.item.audioItem\" or upnp:class derivedfrom \"object.item.videoItem.movie\")",
+                SONGS + FILMS,
+            ),
+        ] {
+            assert_eq!(ask(&state, "Search", "0", criteria, 0, 1).await.1, matches, "{criteria}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -127,6 +127,14 @@ ContentDirectory `Browse` at `POST /control/cds`, or discover it through
 
 Treat other container ids as opaque. `RequestedCount` 0 returns everything.
 
+`Search` works too, but **sends 500 items at most per answer**, whatever
+`RequestedCount` says. `TotalMatches` is the real count: raise `StartingIndex` by
+`NumberReturned` until you have them all. If `UpdateID` changes on the way, the
+library did too, so start again. `upnp:class derivedfrom` with
+`object.item.videoItem` finds films and episodes, with
+`object.item.videoItem.movie` films only. Results come by title;
+`SortCriteria` is ignored.
+
 An item's id is `it:274`; **the number is the id used above**. An item with
 several copies has one `<res>` each, best first, with that copy's own number
 in its `/media/<id>` address. Streams support seeking by byte range.
