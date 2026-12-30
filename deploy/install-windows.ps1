@@ -13,6 +13,10 @@
   address, on another machine, to players on this one's network. -Relay
   alone installs just that.
 
+  It asks what may be done to the videos, with what each thing costs.
+  Pressing Enter at every question changes nothing in them. -NoQuestions
+  answers that way by itself. -Configure asks again later.
+
   To update, run it again with no folders and the new programs beside it.
   -Uninstall takes everything out except the catalog and watch history.
 
@@ -40,6 +44,9 @@ param(
     [string]$Ffmpeg,
     [ipaddress]$Relay,
     [ValidateRange(1, 65535)][int]$RelayPort = 8200,
+    # Go through the questions again on a server that is set up.
+    [switch]$Configure,
+    [switch]$NoQuestions,
     [switch]$Uninstall
 )
 $ErrorActionPreference = 'Stop'
@@ -57,6 +64,114 @@ $KeyFile = Join-Path $Library 'tmdb.key'
 $Programs = 'media-server', 'media-scanner', 'media-enrich', 'media-announcer'
 $Tasks = 'Media server', 'Media scanner', 'Media announcer'
 $Me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$CanAsk = -not $NoQuestions -and -not ($Host.Name -eq 'ConsoleHost' -and [Console]::IsInputRedirected)
+
+# What is asked about, and the settings each answer stands for.
+$Options = @(
+    @{
+        Title   = 'Save subtitles as .srt files'
+        About   = @(
+            'Copies the subtitles inside a video to an .srt file beside it, which'
+            'more players can show. Only where there is no .srt yet.'
+            'Time:    reads each video that has them from end to end, once. In a'
+            '         large library that can take many hours, and posters and plots'
+            '         wait for it.'
+            'Space:   next to none.'
+            'Videos:  not changed.'
+        )
+        Answers = [ordered]@{
+            yes = @{ 'enrich.extract_subtitles' = 'true' }
+            no  = @{ 'enrich.extract_subtitles' = 'false' }
+        }
+    }
+    @{
+        Title   = 'Find intros and credits in TV episodes'
+        About   = @(
+            'So that they can be skipped when playing in a browser.'
+            'Time:    decodes about 15 minutes of sound per episode, once.'
+            'Space:   next to none.'
+            'Videos:  not changed.'
+        )
+        Answers = [ordered]@{
+            yes = @{ 'segments.auto' = 'true' }
+            no  = @{ 'segments.auto' = 'false' }
+        }
+    }
+    @{
+        Title   = 'Clear titles inside videos, and fix the tag Apple players need'
+        About   = @(
+            "Some players show the title stored in a video, often a release name,"
+            "instead of the library's. And some HEVC videos carry a tag that"
+            'iPhones, iPads, Macs and Apple TVs refuse to play.'
+            'Time:    a quick look at every video each time new media arrives.'
+            'Space:   none.'
+            'Videos:  a few bytes change in those that need it, old ones included.'
+            '         This cannot be undone.'
+        )
+        Answers = [ordered]@{
+            yes = @{ 'enrich.strip_titles' = 'true'; 'enrich.fix_hevc_tags' = 'true' }
+            no  = @{ 'enrich.strip_titles' = 'false'; 'enrich.fix_hevc_tags' = 'false' }
+        }
+    }
+    @{
+        Title   = 'Put .srt subtitles inside .mp4 files'
+        About   = @(
+            'For players that do not look at .srt files.'
+            'Time:    writes a full copy of every .mp4 that has an .srt beside it and'
+            '         no subtitles inside, old ones included.'
+            'Space:   next to none, but each copy needs room while it is made.'
+            'Videos:  the copy replaces the video, with the same picture and sound.'
+            '         This cannot be undone.'
+        )
+        Answers = [ordered]@{
+            yes = @{ 'enrich.embed_subtitles' = 'true' }
+            no  = @{ 'enrich.embed_subtitles' = 'false' }
+        }
+    }
+    @{
+        Title   = 'Convert .mkv files to .mp4'
+        About   = @(
+            'Browsers, iPhones and iPads mostly cannot play .mkv. The picture and sound'
+            'are copied as they are. Where browsers cannot play the sound, a stereo'
+            'track is added, also to .mp4 files that arrive from now on.'
+            'Time:    writes a full copy of each video, slower with a track to add.'
+            'Space:   about 85 MB per hour of video for each track added, and each'
+            '         copy needs room while it is made.'
+            'Videos:  THE .MKV IS DELETED once the .mp4 has been checked. Subtitles'
+            '         lose their styling, and ones stored as pictures are dropped if'
+            '         there is an .srt. A video .mp4 cannot hold is left alone.'
+            '         This cannot be undone.'
+            'Answers: new = only files that arrive from now on (a renamed or moved'
+            '         one counts as new); all = every .mkv already here as well.'
+        )
+        Answers = [ordered]@{
+            no  = @{ 'enrich.remux_mkv' = 'false'; 'enrich.remux_new_only' = 'false' }
+            new = @{ 'enrich.remux_mkv' = 'true'; 'enrich.remux_new_only' = 'true' }
+            all = @{ 'enrich.remux_mkv' = 'true'; 'enrich.remux_new_only' = 'false' }
+        }
+    }
+    @{
+        Title   = 'Raise quiet soundtracks'
+        About   = @(
+            'Some films are far quieter than everything else. Adds a louder copy of'
+            'the soundtrack for players to pick first. Only for videos that arrive'
+            'from now on.'
+            'Time:    a minute or two of measuring per film, and a full copy of the'
+            '         quiet ones.'
+            'Space:   about 85 MB per hour of video, or 260 MB if it is in surround,'
+            '         and each copy needs room while it is made.'
+            'Videos:  the copy replaces the video, with the old soundtrack still in'
+            '         it. This cannot be undone.'
+        )
+        Answers = [ordered]@{
+            yes = @{ 'enrich.normalize_loudness' = 'true' }
+            no  = @{ 'enrich.normalize_loudness' = 'false' }
+        }
+    }
+)
+$Steps = 'extract_subtitles', 'strip_titles', 'fix_hevc_tags', 'embed_subtitles', 'fix_frame_timing', 'remux_mkv', 'normalize_loudness'
+# What the programs take to be on when the file does not say.
+$OnUnlessSet = 'enrich.auto', 'enrich.extract_subtitles', 'enrich.fix_hevc_tags', 'segments.auto'
 
 function Write-Text([string]$Path, [string[]]$Lines) {
     # UTF-8 with no byte order mark, which the programs would not expect.
@@ -65,6 +180,99 @@ function Write-Text([string]$Path, [string[]]$Lines) {
 
 function ConvertTo-Toml([string]$Text) {
     '"' + $Text.Replace('\', '\\').Replace('"', '\"') + '"'
+}
+
+# The settings file is changed a line at a time, so that whatever else
+# someone has put in it stays.
+function Get-Setting([string[]]$Lines, [string]$Setting) {
+    $section, $key = $Setting.Split('.')
+    $in = $false
+    foreach ($l in $Lines) {
+        if ($l -match '^\s*\[') { $in = $l -match "^\s*\[\s*$section\s*\]" }
+        elseif ($in -and $l -match "^\s*$key\s*=\s*([^#]*)") { return $Matches[1].Trim() }
+    }
+    if ($Setting -in $OnUnlessSet) { 'true' } else { 'false' }
+}
+
+function Edit-Setting([string[]]$Lines, [string]$Setting, [string]$Value) {
+    $section, $key = $Setting.Split('.')
+    $in = $false
+    $done = $false
+    $new = @(foreach ($l in $Lines) {
+        if ($l -match '^\s*\[') { $in = $l -match "^\s*\[\s*$section\s*\]" }
+        if ($in -and $l -match "^(\s*$key\s*=\s*)[^#]*?(\s*#.*)?$") {
+            $Matches[1] + $Value + $Matches[2]
+            $done = $true
+        } else { $l }
+    })
+    if ($done) { return $new }
+    $new = @(foreach ($l in $Lines) {
+        $l
+        if (-not $done -and $l -match "^\s*\[\s*$section\s*\]") {
+            "$key = $Value"
+            $done = $true
+        }
+    })
+    if (-not $done) { $new += '', "[$section]", "$key = $Value" }
+    $new
+}
+
+# One of the answers, or nothing for just Enter.
+function Read-Answer([string[]]$Answers, [string]$Default) {
+    while ($true) {
+        $typed = (Read-Host "  $($Answers -join ' / ')  [$Default]").Trim()
+        if (-not $typed) { return }
+        $hit = @($Answers | Where-Object { $_.StartsWith($typed, [StringComparison]::OrdinalIgnoreCase) })
+        if ($hit.Count -eq 1) { return $hit[0] }
+        Write-Host "  Type $($Answers -join ' or '), or just Enter for: $Default"
+    }
+}
+
+# The settings with the answers put in.
+function Read-Options([string[]]$Lines) {
+    $n = 0
+    foreach ($o in $Options) {
+        $now = 'as it is'
+        foreach ($a in $o.Answers.Keys) {
+            $want = $o.Answers[$a]
+            if (-not ($want.Keys | Where-Object { (Get-Setting $Lines $_) -ne $want[$_] })) { $now = $a }
+        }
+        $n++
+        Write-Host ''
+        Write-Host "$n of $($Options.Count): $($o.Title)" -ForegroundColor Cyan
+        $o.About | ForEach-Object { Write-Host "  $_" }
+        $answer = Read-Answer @($o.Answers.Keys) $now
+        if ($answer) {
+            $want = $o.Answers[$answer]
+            foreach ($s in $want.Keys) { $Lines = Edit-Setting $Lines $s $want[$s] }
+        }
+    }
+    $Lines
+}
+
+# Enrichment has to run for any of the answers to count, and without a
+# TMDB key it must not look for one.
+function Edit-Enrichment([string[]]$Lines, [bool]$Lookups) {
+    $any = $Lookups -or ($Steps | Where-Object { (Get-Setting $Lines "enrich.$_") -eq 'true' })
+    $Lines = Edit-Setting $Lines 'enrich.skip_tmdb' $(if ($Lookups) { 'false' } else { 'true' })
+    Edit-Setting $Lines 'enrich.auto' $(if ($any) { 'true' } else { 'false' })
+}
+
+function Read-Key([string]$OnEnter) {
+    Write-Host ''
+    Write-Host 'Posters, plots and ratings come from TMDB, which needs a free API key'
+    Write-Host '(https://www.themoviedb.org/settings/api). They are saved beside the videos.'
+    [Net.NetworkCredential]::new('', (Read-Host "TMDB API key, or just Enter $OnEnter" -AsSecureString)).Password.Trim()
+}
+
+function Find-Tool([string]$Tool) {
+    $found = if ($Ffmpeg) { Join-Path $Ffmpeg "$Tool.exe" } else { (Get-Command "$Tool.exe" -ErrorAction SilentlyContinue).Source }
+    if ($found -and (Test-Path -LiteralPath $found)) { $found }
+}
+
+# What was installed since this window opened is only on the PATH of new ones.
+function Update-Path {
+    $env:Path = (@($env:Path) + ('Machine', 'User' | ForEach-Object { [Environment]::GetEnvironmentVariable('Path', $_) }) | Where-Object { $_ }) -join ';'
 }
 
 # Ends the tasks and what they had running, and waits for it: a program
@@ -148,6 +356,10 @@ $settings = @($given | Where-Object { $_ -in 'Movies', 'Tv', 'Music', 'Name', 'A
 if ($hasServer -and $settings) {
     throw "The server is already set up. To change its folders, edit $ScannerConfig as administrator, and for the rest $ServerConfig. Then run this again without -$($settings -join ', -')."
 }
+if ($Configure -and -not $hasServer) {
+    throw "-Configure is for a server that is set up, and there is none here. Name the folders the media is in and it asks the same questions."
+}
+if ($Configure -and -not $CanAsk) { throw '-Configure asks questions, and nobody can answer them here.' }
 if (-not $folders -and -not $hasServer -and -not $Relay -and -not (Test-Path $RelayConfig)) {
     throw "Name the folders the media is in, for example: -Movies 'D:\Movies' -Tv 'D:\TV Shows'"
 }
@@ -158,18 +370,9 @@ foreach ($f in $folders) {
 $wantServer = $hasServer -or $folders
 $wantRelay = $Relay -or (Test-Path $RelayConfig)
 
-if ($folders) {
-    $tools = foreach ($t in 'ffmpeg', 'ffprobe') {
-        $found = if ($Ffmpeg) { Join-Path $Ffmpeg "$t.exe" } else { (Get-Command "$t.exe" -ErrorAction SilentlyContinue).Source }
-        if (-not $found -or -not (Test-Path -LiteralPath $found)) {
-            throw "$t.exe is needed and isn't here. Run: winget install Gyan.FFmpeg   Then open a new PowerShell window as administrator and run this again."
-        }
-        $found
-    }
-}
-
 $source = $PSScriptRoot
-if (-not (Test-Path (Join-Path $source 'media-server.exe'))) {
+$build = -not (Test-Path (Join-Path $source 'media-server.exe'))
+if ($build) {
     $repo = Split-Path $PSScriptRoot
     if (-not (Test-Path (Join-Path $repo 'Cargo.toml'))) {
         throw "The programs aren't beside this script, and it isn't in a clone of the repo to build them from."
@@ -177,6 +380,83 @@ if (-not (Test-Path (Join-Path $source 'media-server.exe'))) {
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
         throw 'Rust is needed to build the programs. Get it from https://rustup.rs and accept the Visual Studio parts it offers. Then open a new PowerShell window as administrator and run this again.'
     }
+}
+
+if ($folders) {
+    $tools = 'ffmpeg', 'ffprobe'
+    if (-not $Ffmpeg) { Update-Path }
+    $missing = @($tools | Where-Object { -not (Find-Tool $_) })
+    if ($missing -and -not $Ffmpeg -and $CanAsk -and (Get-Command winget -ErrorAction SilentlyContinue)) {
+        Write-Host 'ffmpeg, which reads and converts the videos, is needed and is not here.'
+        Write-Host 'Install it now with winget (Gyan.FFmpeg)?'
+        if ((Read-Answer 'yes', 'no' 'yes') -ne 'no') {
+            winget install --id Gyan.FFmpeg -e --source winget
+            Update-Path
+        }
+    }
+    $tools = foreach ($t in $tools) {
+        $found = Find-Tool $t
+        if (-not $found) {
+            throw "$t.exe is needed and isn't here. Run: winget install Gyan.FFmpeg   Then open a new PowerShell window as administrator and run this again."
+        }
+        $found
+    }
+}
+
+# Every question comes before the build, which takes a while.
+if ($folders) {
+    $db = ConvertTo-Toml (Join-Path $Library 'media.db')
+    $scanner = @(
+        '# What each setting does: media-scanner.example.toml in the repo.'
+        '# Run install-windows.ps1 again, with no folders, after changing this,'
+        '# or with -Configure to be asked about the settings again.'
+        "db_path = $db"
+        "ffprobe_path = $(ConvertTo-Toml $tools[1])"
+        ''
+        '[enrich]'
+        'auto = false'
+        'skip_tmdb = true'
+        "api_key_file = $(ConvertTo-Toml $KeyFile)"
+        "ffmpeg_path = $(ConvertTo-Toml $tools[0])"
+        'extract_subtitles = false'
+        'strip_titles = false'
+        'fix_hevc_tags = false'
+        'embed_subtitles = false'
+        'remux_mkv = false'
+        'remux_new_only = false'
+        'normalize_loudness = false'
+        ''
+        '[segments]'
+        'auto = true'
+        foreach ($f in $folders) {
+            ''
+            '[[roots]]'
+            "path = $(ConvertTo-Toml $f.path)"
+            "kind = `"$($f.kind)`""
+        }
+    )
+    if ($CanAsk) {
+        $key = Read-Key 'for none'
+        $scanner = Edit-Enrichment (Read-Options $scanner) ([bool]$key)
+    }
+} elseif ($Configure) {
+    # Two lines an earlier version of this wrote, which may stop being true.
+    $scanner = @([IO.File]::ReadAllLines($ScannerConfig) | Where-Object {
+        $_ -notin '# Adds .nfo, poster and .srt files beside the videos. The settings that', '# would change the videos themselves are off.'
+    })
+    $lookups = (Get-Setting $scanner 'enrich.auto') -eq 'true' -and (Get-Setting $scanner 'enrich.skip_tmdb') -ne 'true'
+    if ((Get-Setting $scanner 'enrich.auto') -ne 'true') {
+        # Nothing it says about the videos is happening, so none of it is
+        # what Enter should keep.
+        foreach ($s in $Steps + 'remux_new_only') { $scanner = Edit-Setting $scanner "enrich.$s" 'false' }
+    }
+    $key = Read-Key $(if ($lookups) { 'to keep the one there is' } else { 'for none' })
+    if ($key) { $scanner = Edit-Setting $scanner 'enrich.api_key_file' (ConvertTo-Toml $KeyFile) }
+    $scanner = Edit-Enrichment (Read-Options $scanner) ($key -or $lookups)
+}
+
+if ($build) {
+    Write-Host ''
     Write-Host 'Building the programs. The first time takes a while.'
     Push-Location $repo
     try { cargo build --release } finally { Pop-Location }
@@ -188,12 +468,9 @@ foreach ($p in $Programs) {
     if ($LASTEXITCODE -ne 0) { throw "$p.exe does not run on this machine." }
 }
 
-if ($folders) {
-    Write-Host 'Posters, plots and ratings come from TMDB, which needs a free API key'
-    Write-Host '(https://www.themoviedb.org/settings/api). They are saved beside the videos.'
-    $key = [Net.NetworkCredential]::new('', (Read-Host 'TMDB API key, or just Enter for none' -AsSecureString)).Password.Trim()
-}
-
+# Stopping a run of enrichment must not lose the rest of its work.
+$enriching = @(Get-Process -Name 'media-enrich' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -and (Split-Path $_.Path) -eq $Dir })
 Remove-Installed
 
 New-Item -ItemType Directory -Force -Path $Dir | Out-Null
@@ -209,33 +486,13 @@ if ($wantServer) {
     icacls $Library /inheritance:r /grant:r "${Me}:(OI)(CI)F" '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Could not set who may use $Library." }
 }
+if ($key) { Write-Text $KeyFile $key }
+if ($scanner) { Write-Text $ScannerConfig $scanner }
+if ($hasServer -and ($Configure -or $enriching)) {
+    # Has the scanner run enrichment though no media is new.
+    Write-Text (Join-Path $Library 'enrich.pending') 'install-windows.ps1'
+}
 if ($folders) {
-    $db = ConvertTo-Toml (Join-Path $Library 'media.db')
-    if ($key) { Write-Text $KeyFile $key }
-    Write-Text $ScannerConfig @(
-        '# What each setting does: media-scanner.example.toml in the repo.'
-        '# Run install-windows.ps1 again, with no folders, after changing this.'
-        "db_path = $db"
-        "ffprobe_path = $(ConvertTo-Toml $tools[1])"
-        ''
-        '# Adds .nfo, poster and .srt files beside the videos. The settings that'
-        '# would change the videos themselves are off.'
-        '[enrich]'
-        "auto = $(if ($key) { 'true' } else { 'false' })"
-        "api_key_file = $(ConvertTo-Toml $KeyFile)"
-        "ffmpeg_path = $(ConvertTo-Toml $tools[0])"
-        'extract_subtitles = true'
-        'strip_titles = false'
-        'embed_subtitles = false'
-        'remux_mkv = false'
-        'fix_hevc_tags = false'
-        foreach ($f in $folders) {
-            ''
-            '[[roots]]'
-            "path = $(ConvertTo-Toml $f.path)"
-            "kind = `"$($f.kind)`""
-        }
-    )
     Write-Text $ServerConfig @(
         '# What each setting does: media-server.example.toml in the repo.'
         '# Run install-windows.ps1 again, with no folders, after changing this.'
@@ -286,6 +543,13 @@ if ($wantServer) {
     if ($server -eq 200) {
         Write-Host "The server is running: http://${env:COMPUTERNAME}:8200/"
         Write-Host "Titles appear as the first scan reaches them. Its log is $scannerLog"
+        if ((Get-ScheduledTask -TaskName 'Media scanner').State -ne 'Running') {
+            Write-Warning 'The scanner has stopped. The end of its log:'
+            if (Test-Path $scannerLog) { Get-Content $scannerLog -Tail 4 }
+        } elseif ($scanner -and (Get-Setting $scanner 'enrich.auto') -eq 'true') {
+            Write-Host 'Work on the videos starts once a scan has finished, and is in the same log.'
+        }
+        if ($scanner) { Write-Host 'To change the answers later, run this with -Configure.' }
     } else {
         Write-Warning "The server is installed but not answering. The logs are $serverLog and $scannerLog"
         foreach ($l in $scannerLog, $serverLog) { if (Test-Path $l) { Get-Content $l -Tail 4 } }

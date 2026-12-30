@@ -51,6 +51,14 @@ fn enrich_command(command: &Path, config: &Path, log_file: Option<&Path>) -> std
     cmd
 }
 
+/// A file beside the catalog that asks for an enrichment run at startup
+/// even if nothing is new, and is removed once a run has succeeded. The
+/// Windows installer leaves it when it has changed what enrichment does,
+/// or had to stop a run.
+fn enrich_request(db_path: &Path) -> PathBuf {
+    db_path.with_file_name("enrich.pending")
+}
+
 /// Debounced, serialized runner for the media-enrich subprocess. Triggered
 /// by new/changed media files, and by a written .srt (so a corrected
 /// sidecar gets re-embedded) — never by other sidecar events, which is
@@ -62,6 +70,8 @@ struct EnrichRunner {
     cfg: EnrichConfig,
     config_path: PathBuf,
     log_file: Option<PathBuf>,
+    /// See enrich_request.
+    request: PathBuf,
     pending: bool,
     last_add: Instant,
     last_run: Option<Instant>,
@@ -76,11 +86,12 @@ struct EnrichRunner {
 const SIDECAR_GRACE: Duration = Duration::from_secs(60);
 
 impl EnrichRunner {
-    fn new(cfg: EnrichConfig, config_path: PathBuf, log_file: Option<PathBuf>) -> Self {
+    fn new(cfg: EnrichConfig, config_path: PathBuf, log_file: Option<PathBuf>, request: PathBuf) -> Self {
         EnrichRunner {
             cfg,
             config_path,
             log_file,
+            request,
             pending: false,
             last_add: Instant::now(),
             last_run: None,
@@ -115,6 +126,7 @@ impl EnrichRunner {
                 Ok(Some(status)) => {
                     if status.success() {
                         tracing::info!("media-enrich run finished");
+                        let _ = std::fs::remove_file(&self.request);
                     } else {
                         // Failed run (network down, missing key, ...): the
                         // backlog still needs enriching — retry on the
@@ -336,7 +348,8 @@ fn run(args: &Args) -> Result<()> {
     let mut conn = media_db::open_rw(&db_path)?;
 
     let roots = files::sync_roots(&conn, &cfg.root_specs())?;
-    let added = reconcile_all(&mut conn, &cfg, &roots)?;
+    let request = enrich_request(&db_path);
+    let added = reconcile_all(&mut conn, &cfg, &roots)? || request.exists();
     let enrich_enabled = cfg.enrich.as_ref().is_some_and(|e| e.auto);
 
     if args.once {
@@ -349,6 +362,7 @@ fn run(args: &Args) -> Result<()> {
             let status = enrich_command(&command, &args.config, args.log_file.as_deref()).status();
             match status {
                 Ok(s) if s.success() => {
+                    let _ = std::fs::remove_file(&request);
                     reconcile_all(&mut conn, &cfg, &roots)?;
                 }
                 Ok(s) => tracing::warn!("media-enrich exited with {s}"),
@@ -364,7 +378,7 @@ fn run(args: &Args) -> Result<()> {
     }
 
     let mut enricher = if enrich_enabled {
-        let mut runner = EnrichRunner::new(cfg.enrich.clone().unwrap(), args.config.clone(), args.log_file.clone());
+        let mut runner = EnrichRunner::new(cfg.enrich.clone().unwrap(), args.config.clone(), args.log_file.clone(), request);
         if added {
             runner.note_media_added();
         }

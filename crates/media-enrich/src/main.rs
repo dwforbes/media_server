@@ -60,7 +60,8 @@ struct Args {
     /// Remux MKV files to MP4 (stream copy; Dolby Digital audio and a
     /// default track wider than stereo gain a stereo AAC twin ahead of
     /// them), and give newly arrived MP4 files whose default track needs
-    /// one the same twin. Also enabled by remux_mkv = true in [enrich].
+    /// one the same twin. Also enabled by remux_mkv = true in [enrich],
+    /// where remux_new_only = true limits it to newly arrived MKVs.
     #[arg(long)]
     remux_mkv: bool,
     /// Skip extracting embedded text subtitle tracks to .srt sidecars (on
@@ -177,6 +178,14 @@ struct EnrichSection {
     /// after verification and removes the .mkv). Opt-in.
     #[serde(default)]
     remux_mkv: bool,
+    /// Remux only the .mkv files catalogued after the step's first run
+    /// under their root. Off: every .mkv there is.
+    #[serde(default)]
+    remux_new_only: bool,
+    /// Leave out everything that needs TMDB (posters, .nfo files) and do
+    /// the steps on the files alone, for a library without a key.
+    #[serde(default)]
+    skip_tmdb: bool,
     /// Extract the best embedded text subtitle track of every video that
     /// has no .srt sidecar to `{stem}.srt`, ahead of playback. Only adds a
     /// sidecar; never touches media files. On by default.
@@ -597,7 +606,8 @@ fn remove_stale_temps(config: &ScannerConfig) {
     }
 }
 
-/// Remux every eligible .mkv under the video roots to .mp4. Dry run:
+/// Remux every eligible .mkv under the video roots to .mp4, or with
+/// remux_new_only those that arrived since the step's first run. Dry run:
 /// probe and report only. (The .mp4 twin pass is twin_mp4_files, after
 /// the loudness step.)
 /// Returns the level of every stereo twin measured along the way, by the
@@ -606,8 +616,28 @@ fn remux_mkv_files(
     config: &ScannerConfig,
     dry_run: bool,
     loudness: Option<&loudness::Policy>,
+    state: &mut LoudnessState,
 ) -> Vec<(PathBuf, remux::TwinLevel)> {
     let mut twin_levels: Vec<(PathBuf, remux::TwinLevel)> = Vec::new();
+    let arrivals = if config.enrich.remux_new_only {
+        match remux_arrivals(config, state) {
+            Ok(arrivals) => Some(arrivals),
+            Err(err) => {
+                eprintln!(
+                    "remux: the catalog could not be read ({err:#}), so new media cannot be told from old; nothing remuxed"
+                );
+                return twin_levels;
+            }
+        }
+    } else {
+        None
+    };
+    // At once: a run cut short must not move the start.
+    if !dry_run {
+        if let Err(err) = state.save() {
+            eprintln!("could not save the loudness memory: {err}");
+        }
+    }
     let mut remuxed = 0usize;
     let mut planned = 0usize;
     let mut skipped: Vec<(PathBuf, String)> = Vec::new();
@@ -623,6 +653,7 @@ fn remux_mkv_files(
             .filter(|e| e.file_type().is_file())
             .map(|e| e.into_path())
             .filter(|p| ext_is(p, "mkv"))
+            .filter(|p| arrivals.as_ref().is_none_or(|new| new.contains(p)))
             .collect();
         paths.sort();
         for path in paths {
@@ -659,6 +690,31 @@ fn remux_mkv_files(
         println!("mkv files remuxed to mp4: {remuxed}");
     }
     twin_levels
+}
+
+/// The files remux_new_only lets the remux step have: catalogued since its
+/// first run under their root. One the catalog does not have yet waits for
+/// the run that its being catalogued sets off.
+fn remux_arrivals(config: &ScannerConfig, state: &mut LoudnessState) -> Result<std::collections::HashSet<PathBuf>> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let db_path = config.db_path.clone().unwrap_or_else(media_db::open::default_db_path);
+    let added = media_db::queries::files::video_added_times(&media_db::open_ro(&db_path)?)?;
+    let mut arrivals = std::collections::HashSet::new();
+    for root in config.roots.iter().filter(|r| (r.kind == "movies" || r.kind == "tv") && r.path.is_dir()) {
+        let here = || added.iter().filter(|(path, _)| path.starts_with(&root.path));
+        let start = state.remux_since_or_start(&root.path, here().map(|(_, t)| *t).min(), now);
+        if start.first {
+            println!(
+                "remux: .mkv files arriving in {} from now on are converted; those already there are left alone",
+                root.path.display()
+            );
+        }
+        arrivals.extend(here().filter(|(_, t)| start.is_new(**t)).map(|(path, _)| path.clone()));
+    }
+    Ok(arrivals)
 }
 
 fn ext_is(path: &Path, ext: &str) -> bool {
@@ -1182,11 +1238,14 @@ fn main() -> Result<()> {
         min_gain: config.enrich.loudness_min_gain.max(1.0),
     };
     let mut loudness_state = LoudnessState::load(&state_dir);
+    if !(do_remux && config.enrich.remux_new_only) {
+        loudness_state.forget_remux_start();
+    }
     if args.dry_run {
         // Remux and extraction planning are probe-only, so the dry run can
         // show them in full.
         if do_remux {
-            remux_mkv_files(&config, true, None);
+            remux_mkv_files(&config, true, None, &mut loudness_state);
         }
         if do_extract {
             extract_embedded_subtitles(&config, true, &mut captions);
@@ -1224,7 +1283,7 @@ fn main() -> Result<()> {
         // A stereo twin is an encode already: with loudness on, a quiet
         // one is raised as it is made.
         let twin_levels = if do_remux {
-            remux_mkv_files(&config, false, do_loudness.then_some(&loudness_policy))
+            remux_mkv_files(&config, false, do_loudness.then_some(&loudness_policy), &mut loudness_state)
         } else {
             Vec::new()
         };
@@ -1287,6 +1346,11 @@ fn main() -> Result<()> {
         if let Err(err) = captions.save() {
             eprintln!("could not save the caption memory: {err}");
         }
+    }
+
+    if config.enrich.skip_tmdb {
+        println!("posters and plots are off (skip_tmdb = true in [enrich])");
+        return Ok(());
     }
 
     // Gather every movie file and decide what to do with it. A file needs

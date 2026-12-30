@@ -305,9 +305,9 @@ On Windows the installer below sets it up (`-Relay`).
 
 The whole server runs on Windows 10 or later (64-bit), for media on that machine's own
 drives. Build it on the Mac with `deploy/build-windows.sh`, which puts the programs and
-their installer in `target/windows/`; copy that folder to the Windows box. It needs ffmpeg
-(`winget install Gyan.FFmpeg`, unless it is there already). Then, in a new PowerShell window opened as administrator,
-in that folder:
+their installer in `target/windows/`; copy that folder to the Windows box. It needs ffmpeg,
+and offers to install it with winget if it isn't there. In a PowerShell window opened as
+administrator, in that folder:
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass -Force
@@ -327,19 +327,26 @@ network shares), the announcer as Local Service.
 | Programs and settings | `C:\Program Files\MediaServer` (`scanner.toml`, `server.toml`, `announcer.toml`) |
 | Catalog, watch history, logs | `C:\ProgramData\MediaServer` |
 | Update, or apply changed settings | copy the new folder over and run it again with no arguments |
+| Change what may be done to the videos | run it with `-Configure` |
 | Remove | `-Uninstall`; the catalog and watch history stay |
 
-The settings it writes have enrichment add files beside the videos but never change the
-videos themselves; `media-scanner.example.toml` has the rest. It is
+It asks about each thing that reads or changes the videos at length (saving subtitles,
+finding intros, clearing titles, embedding subtitles, converting `.mkv`, raising quiet
+soundtracks), with what it costs in time and space. Enter at every question changes nothing
+in the videos; `-NoQuestions` answers that way unattended. `-Configure` asks again on a
+server that is set up, keeps whatever else is in `scanner.toml`, and starts on the videos
+already there without waiting for new ones. The rest of the settings are in
+`media-scanner.example.toml`. It is
 a server of its own, with its own library, profiles and watch history. A PC that sleeps
 serves nothing until it wakes.
 
 **Without a Mac, from a clone.** The installer builds the programs itself when they aren't
-beside it. That takes Git, ffmpeg and Rust:
+beside it. That takes Git, Rust and ffmpeg:
 
-1. `winget install Git.Git` and `winget install Gyan.FFmpeg`. Both are optional: skip
-   whichever the PC already has. The installer looks for `ffmpeg.exe` and `ffprobe.exe` on
-   the PATH; if they are somewhere else, name their folder with `-Ffmpeg 'C:\ffmpeg\bin'`.
+1. `winget install Git.Git`, unless the PC already has it. ffmpeg needs nothing here: the
+   installer looks for `ffmpeg.exe` and `ffprobe.exe` on the PATH and offers to install them
+   if they are missing. If they are somewhere else, name their folder with
+   `-Ffmpeg 'C:\ffmpeg\bin'`.
 2. Rust from <https://rustup.rs>. Accept the Visual Studio parts it offers: they hold the
    linker and the C compiler.
 3. In a new PowerShell window opened as administrator:
@@ -911,6 +918,11 @@ a folder; `--dry-run` lists what would change). It runs **after the loudness ste
 a file that step raised already has a stereo default (its mixdown, see below), so the
 plain twin is the fallback for new files loudness left alone — within range, or with
 no headroom to raise.
+
+Every `.mkv` in the library is converted, old ones included. `remux_new_only = true` limits
+it to those catalogued after its first run under their root, which itself converts nothing;
+a folder added to the config later, or a catalog made afresh, starts the same way. The
+catalog goes by name, so a file that is renamed or moved counts as new.
 
 Only clean candidates are converted; everything else is listed as "kept as-is" with
 the reason: video other than H.264/HEVC/AV1, audio MP4 can't carry natively (DTS,

@@ -72,6 +72,10 @@ embed_subtitles = true
 # the same twin (after the loudness step, whose raised track is a stereo
 # mixdown already). Replaces whole media files — opt-in.
 #remux_mkv = true
+# Convert only the .mkv files catalogued after this setting's first run
+# (counted per root) and leave the ones already there alone. A renamed or
+# moved file counts as new. Off: every .mkv is converted.
+#remux_new_only = true
 # "Newly arrived" for the .mp4 twin pass: catalogued on or after this day
 # (UTC). Unset: from the pass's first run on. Older files one at a time:
 # media-enrich --twin-path.
@@ -94,6 +98,8 @@ embed_subtitles = true
 # A file holding the TMDB key and nothing else, where the environment
 # can't carry it (Windows).
 #api_key_file = 'C:\ProgramData\MediaServer\library\tmdb.key'
+# No TMDB key: leave out posters and plots, and do only the steps above.
+#skip_tmdb = true
 
 # On Windows, single quotes keep the backslashes: path = 'D:\Movies'
 [[roots]]

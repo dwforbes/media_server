@@ -11,7 +11,8 @@
 //!
 //! The stereo-twin pass over .mp4 files keeps its memory here as well
 //! (`twin_since`, and a stamp per file it has looked at), being the same
-//! kind of going-forward step over the same files.
+//! kind of going-forward step over the same files. So does the .mkv remux
+//! when it is limited to new files (`remux_since`), a start per root.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -59,6 +60,8 @@ struct FileFormat {
     twin_since: Option<i64>,
     #[serde(default)]
     twins: HashMap<String, TwinLook>,
+    #[serde(default)]
+    remux_since: HashMap<String, i64>,
 }
 
 pub struct LoudnessState {
@@ -67,7 +70,23 @@ pub struct LoudnessState {
     entries: HashMap<String, Entry>,
     twin_since: Option<i64>,
     twins: HashMap<String, TwinLook>,
+    remux_since: HashMap<String, i64>,
     dirty: bool,
+}
+
+pub struct RemuxStart {
+    pub since: i64,
+    /// Whether that is now, this being the first run.
+    pub first: bool,
+}
+
+impl RemuxStart {
+    /// Whether a file catalogued at `added` arrived after the start. None
+    /// has on the first run, whatever the clock says; and as the catalog
+    /// counts in whole seconds, one from the very same second has not.
+    pub fn is_new(&self, added: i64) -> bool {
+        !self.first && added > self.since
+    }
 }
 
 fn key(media: &Path) -> String {
@@ -89,6 +108,7 @@ impl LoudnessState {
             entries: stored.files,
             twin_since: stored.twin_since,
             twins: stored.twins,
+            remux_since: stored.remux_since,
             dirty: false,
         }
     }
@@ -118,6 +138,32 @@ impl LoudnessState {
             self.dirty = true;
             now
         })
+    }
+
+    /// From when on an .mkv under this root counts as new to the remux
+    /// step: the step's first run there. Per root, so that a folder added
+    /// to the config later is not taken for a folder full of arrivals.
+    /// `earliest` is when the root's oldest file was catalogued: later
+    /// than the start means the catalog was made afresh and dates every
+    /// file as new, so the step starts again. The step deletes originals;
+    /// all of this errs towards leaving files alone.
+    pub fn remux_since_or_start(&mut self, root: &Path, earliest: Option<i64>, now: i64) -> RemuxStart {
+        let root = media_db::paths::catalog_root(root);
+        match self.remux_since.get(&root) {
+            Some(&since) if earliest.is_none_or(|t| t <= since) => RemuxStart { since, first: false },
+            _ => {
+                self.remux_since.insert(root, now);
+                self.dirty = true;
+                RemuxStart { since: now, first: true }
+            }
+        }
+    }
+
+    /// The remux step is off, or takes every file: should it be limited to
+    /// new files again, that means new from then on.
+    pub fn forget_remux_start(&mut self) {
+        self.dirty |= !self.remux_since.is_empty();
+        self.remux_since.clear();
     }
 
     /// The twin pass looked at the file already, and it is unchanged.
@@ -205,6 +251,7 @@ impl LoudnessState {
             files: self.entries.clone(),
             twin_since: self.twin_since,
             twins: self.twins.clone(),
+            remux_since: self.remux_since.clone(),
         })
         .map_err(std::io::Error::other)?;
         media_db::sidecar::write_atomic(&self.path, &json)
@@ -262,6 +309,33 @@ mod tests {
         std::fs::remove_file(&mp4).unwrap();
         state.forget_missing();
         assert!(state.entries.is_empty() && state.twins.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remux_starts_once_per_root() {
+        let dir = std::env::temp_dir().join(format!("enrich-remux-since-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (films, more) = (Path::new("/m/Films"), Path::new("/m/More"));
+        let mut state = LoudnessState::load(&dir);
+        let start = state.remux_since_or_start(films, Some(900), 1000);
+        assert!(start.first && start.since == 1000);
+        assert!(!start.is_new(999) && !start.is_new(1000) && !start.is_new(1001));
+        state.save().unwrap();
+
+        let mut state = LoudnessState::load(&dir);
+        let again = state.remux_since_or_start(Path::new("/m/Films/"), Some(900), 2000);
+        assert!(!again.first && again.since == 1000, "the first run stays the start");
+        assert!(!again.is_new(1000) && again.is_new(1001));
+        // A root added later starts when it is first seen.
+        assert_eq!(state.remux_since_or_start(more, Some(2500), 3000).since, 3000);
+        assert_eq!(state.remux_since_or_start(films, None, 3000).since, 1000);
+        // The catalog was made afresh: everything in it looks new.
+        let rebuilt = state.remux_since_or_start(films, Some(4000), 5000);
+        assert!(rebuilt.first && rebuilt.since == 5000);
+        // Switched off and on again.
+        state.forget_remux_start();
+        assert_eq!(state.remux_since_or_start(films, Some(4000), 6000).since, 6000);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

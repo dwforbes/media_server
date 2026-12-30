@@ -84,6 +84,14 @@ pub struct EnrichConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub remux_mkv: bool,
+    /// Read by media-enrich: remux only newly arrived MKV files, and leave
+    /// TMDB out. Accepted here; the scanner does not act on them.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub remux_new_only: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub skip_tmdb: bool,
     /// Read by media-enrich: extract embedded text subtitles to .srt
     /// sidecars (default on). Accepted here; the scanner does not act on it.
     #[serde(default = "default_true")]
