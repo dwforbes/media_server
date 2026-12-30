@@ -306,7 +306,7 @@ On Windows the installer below sets it up (`-Relay`).
 The whole server runs on Windows 10 or later (64-bit), for media on that machine's own
 drives. Build it on the Mac with `deploy/build-windows.sh`, which puts the programs and
 their installer in `target/windows/`; copy that folder to the Windows box. It needs ffmpeg
-(`winget install Gyan.FFmpeg`). Then, in a new PowerShell window opened as administrator,
+(`winget install Gyan.FFmpeg`, unless it is there already). Then, in a new PowerShell window opened as administrator,
 in that folder:
 
 ```powershell
@@ -337,7 +337,9 @@ serves nothing until it wakes.
 **Without a Mac, from a clone.** The installer builds the programs itself when they aren't
 beside it. That takes Git, ffmpeg and Rust:
 
-1. `winget install Git.Git` and `winget install Gyan.FFmpeg`.
+1. `winget install Git.Git` and `winget install Gyan.FFmpeg`. Both are optional: skip
+   whichever the PC already has. The installer looks for `ffmpeg.exe` and `ffprobe.exe` on
+   the PATH; if they are somewhere else, name their folder with `-Ffmpeg 'C:\ffmpeg\bin'`.
 2. Rust from <https://rustup.rs>. Accept the Visual Studio parts it offers: they hold the
    linker and the C compiler.
 3. In a new PowerShell window opened as administrator:
