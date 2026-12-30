@@ -6,6 +6,8 @@ use anyhow::{Context, Result};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 
+use crate::config::Config;
+
 const SSDP_ADDR: &str = "239.255.255.250:1900";
 const MAX_AGE: u32 = 1800;
 pub const SERVER_ID: &str = "Darwin/UPnP/1.0 RustMediaServer/0.1";
@@ -26,9 +28,10 @@ fn targets(uuid: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Receiver: one socket on 0.0.0.0:1900, joined to the SSDP group on every
-/// announce interface so M-SEARCH is heard from each attached network.
-pub fn bind_socket(interfaces: &[Ipv4Addr]) -> Result<Arc<UdpSocket>> {
+/// Receiver: one socket on 0.0.0.0:1900. respond_loop joins it to the SSDP
+/// group on every announce interface, so M-SEARCH is heard from each
+/// attached network.
+pub fn bind_socket() -> Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
         .context("creating SSDP socket")?;
     socket.set_reuse_address(true)?;
@@ -37,26 +40,26 @@ pub fn bind_socket(interfaces: &[Ipv4Addr]) -> Result<Arc<UdpSocket>> {
     let addr: SocketAddr = "0.0.0.0:1900".parse().unwrap();
     socket.bind(&addr.into()).context("binding UDP 1900")?;
     socket.set_nonblocking(true)?;
-    let socket = UdpSocket::from_std(socket.into())?;
-    let group = Ipv4Addr::new(239, 255, 255, 250);
-    if interfaces.is_empty() {
-        socket
-            .join_multicast_v4(group, Ipv4Addr::UNSPECIFIED)
-            .context("joining SSDP multicast group")?;
-    } else {
-        for iface in interfaces {
-            if let Err(err) = socket.join_multicast_v4(group, *iface) {
-                tracing::warn!("could not join SSDP group on {iface}: {err}");
-            }
+    Ok(UdpSocket::from_std(socket.into())?)
+}
+
+/// How often the responder looks for networks it has not joined yet.
+const REJOIN: Duration = Duration::from_secs(30);
+
+fn join_group(socket: &UdpSocket, interfaces: &[Ipv4Addr]) {
+    let everywhere = [Ipv4Addr::UNSPECIFIED];
+    for iface in if interfaces.is_empty() { &everywhere } else { interfaces } {
+        // Joining twice is refused, which is as good as joined.
+        if let Err(err) = socket.join_multicast_v4(Ipv4Addr::new(239, 255, 255, 250), *iface) {
+            tracing::debug!("SSDP group on {iface}: {err}");
         }
     }
-    Ok(Arc::new(socket))
 }
 
 /// Announce senders: one socket per interface with IP_MULTICAST_IF set, so
 /// NOTIFY goes out on every attached network (all advertising the same
 /// canonical LOCATION).
-pub fn make_senders(interfaces: &[Ipv4Addr]) -> Result<Arc<Vec<(Ipv4Addr, UdpSocket)>>> {
+fn make_senders(interfaces: &[Ipv4Addr]) -> Vec<(Ipv4Addr, UdpSocket)> {
     let mut senders = Vec::new();
     for iface in interfaces {
         let make = || -> Result<UdpSocket> {
@@ -72,7 +75,7 @@ pub fn make_senders(interfaces: &[Ipv4Addr]) -> Result<Arc<Vec<(Ipv4Addr, UdpSoc
             Err(err) => tracing::warn!("no SSDP announcements on {iface}: {err}"),
         }
     }
-    Ok(Arc::new(senders))
+    senders
 }
 
 /// Directly attached IPv4 networks, as (address, netmask). SSDP is
@@ -85,12 +88,22 @@ pub fn local_networks() -> Vec<(Ipv4Addr, Ipv4Addr)> {
         .map(|ifs| {
             ifs.into_iter()
                 .filter_map(|i| match i.addr {
-                    if_addrs::IfAddr::V4(a) => Some((a.ip, a.netmask)),
+                    if_addrs::IfAddr::V4(a) => Some((a.ip, netmask(a.prefixlen)?)),
                     _ => None,
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The mask for a prefix length. The library's own `netmask` is a guess
+/// on Windows, and 0.0.0.0 when it finds nothing to go by: a network that
+/// every address is on. None for that, and for any length that can't be.
+fn netmask(prefix_len: u8) -> Option<Ipv4Addr> {
+    match prefix_len {
+        1..=32 => Some(Ipv4Addr::from(u32::MAX << (32 - prefix_len))),
+        _ => None,
+    }
 }
 
 pub fn on_link(nets: &[(Ipv4Addr, Ipv4Addr)], src: IpAddr) -> bool {
@@ -109,16 +122,24 @@ const REPLY_RATE: f64 = 25.0;
 const REPLY_BURST: f64 = 100.0;
 
 /// Answer M-SEARCH queries forever.
-pub async fn respond_loop(socket: Arc<UdpSocket>, uuid: String, location: String) {
-    let nets = local_networks();
-    if nets.is_empty() {
-        tracing::warn!("no local networks found; answering M-SEARCH from any source");
-    }
+pub async fn respond_loop(socket: UdpSocket, cfg: Arc<Config>, uuid: String, location: String) {
+    let mut nets = Vec::new();
     let mut buf = [0u8; 2048];
     let mut tokens = REPLY_BURST;
     let mut last = Instant::now();
+    // Again and again, not once: a network that comes up later, or drops
+    // out and returns, comes without its membership.
+    let mut rejoin = tokio::time::interval(REJOIN);
     loop {
-        let (len, src) = match socket.recv_from(&mut buf).await {
+        let received = tokio::select! {
+            _ = rejoin.tick() => {
+                join_group(&socket, &cfg.ssdp_interfaces());
+                nets = local_networks();
+                continue;
+            }
+            received = socket.recv_from(&mut buf) => received,
+        };
+        let (len, src) = match received {
             Ok(x) => x,
             Err(err) => {
                 tracing::warn!("SSDP recv error: {err}");
@@ -167,8 +188,19 @@ pub async fn respond_loop(socket: Arc<UdpSocket>, uuid: String, location: String
 
 #[cfg(test)]
 mod tests {
-    use super::on_link;
+    use super::{netmask, on_link};
     use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn no_network_holds_every_address() {
+        assert_eq!(netmask(23), Some(Ipv4Addr::new(255, 255, 254, 0)));
+        assert_eq!((netmask(0), netmask(33)), (None, None));
+        for i in if_addrs::get_if_addrs().unwrap() {
+            if let (false, if_addrs::IfAddr::V4(a)) = (cfg!(windows), i.addr) {
+                assert_eq!(netmask(a.prefixlen), Some(a.netmask));
+            }
+        }
+    }
 
     #[test]
     fn on_link_matches_attached_subnets_only() {
@@ -220,27 +252,27 @@ async fn notify(
 /// beat apart — multicast is unacknowledged and lossy (wifi especially),
 /// so a single datagram per cycle leaves clients waiting a whole interval
 /// when one drops.
-pub async fn alive_loop(
-    senders: Arc<Vec<(Ipv4Addr, UdpSocket)>>,
-    unicast_clients: Vec<IpAddr>,
-    uuid: String,
-    location: String,
-    every_secs: u64,
-) {
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(every_secs.max(30)));
+pub async fn alive_loop(cfg: Arc<Config>, uuid: String, location: String) {
+    let every = Duration::from_secs(cfg.ssdp_alive_secs.max(30));
+    let mut interval = tokio::time::interval(every);
+    let mut interfaces = Vec::new();
+    let mut senders = Vec::new();
     loop {
         interval.tick().await; // first tick fires immediately (startup burst)
-        notify(&senders, &unicast_clients, &uuid, &location, true).await;
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        notify(&senders, &unicast_clients, &uuid, &location, true).await;
+        let now = cfg.ssdp_interfaces();
+        if now != interfaces {
+            let list: Vec<String> = now.iter().map(|i| i.to_string()).collect();
+            tracing::info!("SSDP announcing on [{}]", list.join(", "));
+            senders = make_senders(&now);
+            interfaces = now;
+        }
+        notify(&senders, &cfg.ssdp_unicast_clients, &uuid, &location, true).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        notify(&senders, &cfg.ssdp_unicast_clients, &uuid, &location, true).await;
     }
 }
 
-pub async fn byebye(
-    senders: &[(Ipv4Addr, UdpSocket)],
-    unicast_clients: &[IpAddr],
-    uuid: &str,
-    location: &str,
-) {
-    notify(senders, unicast_clients, uuid, location, false).await;
+pub async fn byebye(cfg: &Config, uuid: &str, location: &str) {
+    let senders = make_senders(&cfg.ssdp_interfaces());
+    notify(&senders, &cfg.ssdp_unicast_clients, uuid, location, false).await;
 }

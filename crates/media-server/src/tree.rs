@@ -143,7 +143,9 @@ pub fn entries_for(parent: &ObjectId, list: Vec<BrowseItem>) -> Vec<Entry> {
 }
 
 fn root_title(path: &str) -> String {
-    path.rsplit('/').next().unwrap_or(path).to_string()
+    // A whole drive or "/" has no last part, and goes by all of it.
+    let name = std::path::Path::new(path).file_name();
+    name.map_or(path.into(), |n| n.to_string_lossy()).into_owned()
 }
 
 /// "Season 2 (2001)" — the year is the season's earliest air date on

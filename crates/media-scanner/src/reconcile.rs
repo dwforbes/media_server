@@ -65,7 +65,7 @@ pub fn reconcile_root(
     for entry in WalkDir::new(root_path)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_entry(|e| !media_db::paths::is_hidden(&e.file_name().to_string_lossy()))
     {
         let entry = match entry {
             Ok(e) => e,
@@ -83,7 +83,7 @@ pub fn reconcile_root(
             let name = entry.file_name().to_str().unwrap_or("");
             if name == extract::SHOW_NFO || name == extract::SEASON_NFO {
                 if let Ok(rel) = entry.path().strip_prefix(root_path) {
-                    let rel = rel.to_string_lossy();
+                    let rel = media_db::paths::catalog_rel(rel);
                     if let Err(err) = extract::ingest_tv_dir_nfo(conn, root, &rel) {
                         tracing::warn!("ingesting {}/{rel}: {err:#}", root.path);
                     }
@@ -93,7 +93,7 @@ pub fn reconcile_root(
         }
         let Some(mime) = media_mime(root, entry.path()) else { continue };
         let Ok(rel) = entry.path().strip_prefix(root_path) else { continue };
-        let rel = rel.to_string_lossy().to_string();
+        let rel = media_db::paths::catalog_rel(rel);
         let Some((size, mtime)) = stat(entry.path()) else { continue };
         if too_fresh(mtime, settle) {
             tracing::debug!("skipping {} (still being written)", entry.path().display());

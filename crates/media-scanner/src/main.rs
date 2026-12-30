@@ -36,6 +36,21 @@ fn resolve_enrich_command(command: &str) -> PathBuf {
     PathBuf::from(command)
 }
 
+/// The media-enrich call. It prints what it does, which goes where this
+/// program's own log goes.
+fn enrich_command(command: &Path, config: &Path, log_file: Option<&Path>) -> std::process::Command {
+    let mut cmd = std::process::Command::new(command);
+    cmd.arg("--config").arg(config);
+    if let Some(log) = log_file {
+        for redirect in [std::process::Command::stdout, std::process::Command::stderr] {
+            if let Ok(file) = media_db::logging::append(log) {
+                redirect(&mut cmd, file);
+            }
+        }
+    }
+    cmd
+}
+
 /// Debounced, serialized runner for the media-enrich subprocess. Triggered
 /// by new/changed media files, and by a written .srt (so a corrected
 /// sidecar gets re-embedded) — never by other sidecar events, which is
@@ -46,6 +61,7 @@ fn resolve_enrich_command(command: &str) -> PathBuf {
 struct EnrichRunner {
     cfg: EnrichConfig,
     config_path: PathBuf,
+    log_file: Option<PathBuf>,
     pending: bool,
     last_add: Instant,
     last_run: Option<Instant>,
@@ -60,10 +76,11 @@ struct EnrichRunner {
 const SIDECAR_GRACE: Duration = Duration::from_secs(60);
 
 impl EnrichRunner {
-    fn new(cfg: EnrichConfig, config_path: PathBuf) -> Self {
+    fn new(cfg: EnrichConfig, config_path: PathBuf, log_file: Option<PathBuf>) -> Self {
         EnrichRunner {
             cfg,
             config_path,
+            log_file,
             pending: false,
             last_add: Instant::now(),
             last_run: None,
@@ -127,11 +144,7 @@ impl EnrichRunner {
         self.pending = false;
         self.last_run = Some(Instant::now());
         let command = resolve_enrich_command(&self.cfg.command);
-        match std::process::Command::new(&command)
-            .arg("--config")
-            .arg(&self.config_path)
-            .spawn()
-        {
+        match enrich_command(&command, &self.config_path, self.log_file.as_deref()).spawn() {
             Ok(child) => {
                 tracing::info!("new media settled; running {}", command.display());
                 self.child = Some(child);
@@ -299,17 +312,24 @@ struct Args {
     /// Run a single reconcile pass and exit (no watching).
     #[arg(long)]
     once: bool,
+    /// Append the log to this file instead of printing it, for a host
+    /// that keeps no output of background programs (Windows).
+    #[arg(long)]
+    log_file: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
-        )
-        .init();
-
     let args = Args::parse();
+    media_db::logging::init(args.log_file.as_deref())?;
+    // What stops it belongs in the log too: nobody sees it printed.
+    run(&args).inspect_err(|err| {
+        if args.log_file.is_some() {
+            tracing::error!("{err:#}");
+        }
+    })
+}
+
+fn run(args: &Args) -> Result<()> {
     let cfg = Config::load(&args.config)?;
     let db_path = cfg.db_path();
     tracing::info!("opening catalog database {}", db_path.display());
@@ -326,10 +346,7 @@ fn main() -> Result<()> {
             let enrich = cfg.enrich.as_ref().unwrap();
             let command = resolve_enrich_command(&enrich.command);
             tracing::info!("new media found; running {}", command.display());
-            let status = std::process::Command::new(&command)
-                .arg("--config")
-                .arg(&args.config)
-                .status();
+            let status = enrich_command(&command, &args.config, args.log_file.as_deref()).status();
             match status {
                 Ok(s) if s.success() => {
                     reconcile_all(&mut conn, &cfg, &roots)?;
@@ -347,7 +364,7 @@ fn main() -> Result<()> {
     }
 
     let mut enricher = if enrich_enabled {
-        let mut runner = EnrichRunner::new(cfg.enrich.clone().unwrap(), args.config.clone());
+        let mut runner = EnrichRunner::new(cfg.enrich.clone().unwrap(), args.config.clone(), args.log_file.clone());
         if added {
             runner.note_media_added();
         }
@@ -522,12 +539,10 @@ fn locate<'a>(roots: &'a [Root], path: &Path) -> Result<Option<(&'a Root, String
     else {
         return Ok(None);
     };
-    let rel = path
-        .strip_prefix(&root.path)
-        .context("path not under root")?
-        .to_string_lossy()
-        .to_string();
-    if rel.is_empty() || rel.split('/').any(|c| c.starts_with('.')) {
+    let rel = media_db::paths::catalog_rel(
+        path.strip_prefix(&root.path).context("path not under root")?,
+    );
+    if rel.is_empty() || rel.split('/').any(media_db::paths::is_hidden) {
         return Ok(None);
     }
     Ok(Some((root, rel)))
@@ -679,7 +694,7 @@ fn scan_subtree(
     for entry in WalkDir::new(dir)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_entry(|e| !media_db::paths::is_hidden(&e.file_name().to_string_lossy()))
         .flatten()
     {
         if entry.file_type().is_file() {

@@ -26,7 +26,7 @@ crates/media-title     inspect/neutralize embedded container titles (see below)
 crates/media-announcer SSDP relay beacon for other network segments (see below)
 media-scanner.example.toml   example configs — copy to media-scanner.toml /
 media-server.example.toml    media-server.toml (gitignored) and edit
-deploy/                systemd units; install and update scripts for the announcer on macOS and Windows
+deploy/                systemd units; the Windows build and installer; the macOS announcer's update script
 ```
 
 ## Build & run
@@ -299,22 +299,41 @@ the binary should be ad-hoc signed with a stable identifier
 rebuilds. The announcer needs no privileges, no state, and no database — just the
 config and the network.
 
-On **Windows** (10 or later, 64-bit), it runs as a scheduled task from boot, with nobody
-signed in. `deploy/build-windows-announcer.sh` builds it on the Mac, into
-`target/windows-announcer/` together with its installer. Copy that folder to the Windows
-box and, in PowerShell opened as administrator, in that folder:
+On Windows the installer below sets it up (`-Relay`).
+
+### Windows
+
+The whole server runs on Windows 10 or later (64-bit), for media on that machine's own
+drives. Build it on the Mac with `deploy/build-windows.sh`, which puts the programs and
+their installer in `target/windows/`; copy that folder to the Windows box. It needs ffmpeg
+(`winget install Gyan.FFmpeg`). Then, in a new PowerShell window opened as administrator,
+in that folder:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File install-windows-announcer.ps1 -Server 192.168.0.10
+Set-ExecutionPolicy -Scope Process Bypass -Force
+.\install-windows.ps1 -Movies 'D:\Movies' -Tv 'D:\TV Shows' -Music 'E:\Music' -Relay 192.168.0.10
 ```
 
-`-Server` is the media server's address. The installer copies the program to
-`C:\Program Files\MediaServer`, opens UDP 1900 and TCP 8201 in Windows Firewall to devices
-on the same network, starts the task, and says whether it reached the server. To update,
-copy the new folder over and run it again without `-Server`; `-Uninstall` removes all of
-it. The log is `C:\ProgramData\MediaServer\media-announcer.log`. With Rust on the Windows
-box, running the script from a clone of the repo builds the program there instead. A PC
-that sleeps announces nothing until it wakes.
+Name only the kinds there are; several folders go `'D:\Movies','E:\Films'`. `-Relay` is
+optional: the address of a media server on *another* machine for the announcer to relay
+here, and on its own it installs just the announcer. `-Name` sets what players call this
+server. The installer asks for a TMDB key, opens the ports in Windows Firewall to private
+addresses only, and starts everything as scheduled tasks that run from boot with nobody
+signed in: scanner and server as an ordinary user under the installing account (so no
+network shares), the announcer as Local Service.
+
+| | |
+|---|---|
+| Programs and settings | `C:\Program Files\MediaServer` (`scanner.toml`, `server.toml`, `announcer.toml`) |
+| Catalog, watch history, logs | `C:\ProgramData\MediaServer` |
+| Update, or apply changed settings | copy the new folder over and run it again with no arguments |
+| Remove | `-Uninstall`; the catalog and watch history stay |
+
+The settings it writes have enrichment add files beside the videos but never change the
+videos themselves; `media-scanner.example.toml` has the rest. With Rust on the Windows
+box, running the script from a clone of the repo builds the programs there instead. It is
+a server of its own, with its own library, profiles and watch history. A PC that sleeps
+serves nothing until it wakes.
 
 ## How the pieces cooperate
 

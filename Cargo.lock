@@ -982,6 +982,7 @@ dependencies = [
  "regex",
  "rusqlite",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

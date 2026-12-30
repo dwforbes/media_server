@@ -91,7 +91,11 @@ embed_subtitles = true
 #loudness_target = -24.0
 #loudness_min_gain = 4.0
 #ffmpeg_path = "ffmpeg"
+# A file holding the TMDB key and nothing else, where the environment
+# can't carry it (Windows).
+#api_key_file = 'C:\ProgramData\MediaServer\library\tmdb.key'
 
+# On Windows, single quotes keep the backslashes: path = 'D:\Movies'
 [[roots]]
 path = "/mnt/media/Movies"
 kind = "movies"

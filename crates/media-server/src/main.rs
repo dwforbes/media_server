@@ -28,19 +28,40 @@ struct Args {
     /// Path to the TOML config file.
     #[arg(long, default_value = "media-server.toml")]
     config: PathBuf,
+    /// Append the log to this file instead of printing it, for a host
+    /// that keeps no output of background programs (Windows).
+    #[arg(long)]
+    log_file: Option<PathBuf>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
-        )
-        .init();
-
     let args = Args::parse();
-    let cfg = config::Config::load(&args.config)?;
+    media_db::logging::init(args.log_file.as_deref())?;
+    // What stops it belongs in the log too: nobody sees it printed.
+    run(&args).await.inspect_err(|err| {
+        if args.log_file.is_some() {
+            tracing::error!("{err:#}");
+        }
+    })
+}
+
+/// Started at boot, this can be running before the network is up; then
+/// there is no address to give out yet.
+async fn wait_for_network(cfg: &config::Config) {
+    for attempt in 0..60 {
+        if !cfg.ssdp_interfaces().is_empty() && cfg.advertised_ip().is_ok() {
+            return;
+        }
+        if attempt == 0 {
+            tracing::info!("waiting for the network");
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+async fn run(args: &Args) -> Result<()> {
+    let cfg = Arc::new(config::Config::load(&args.config)?);
     // rustls needs one process-wide crypto provider; ring is the only one
     // compiled in (no cmake/C toolchain needed on the Pi).
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -49,6 +70,7 @@ async fn main() -> Result<()> {
     let conn = media_db::open_ro(&db_path)?;
     let profiles = profiles::open(&db_path)?;
     let uuid = config::load_or_create_uuid(&db_path)?;
+    wait_for_network(&cfg).await;
     let ip = cfg.advertised_ip()?;
     let base_url = format!("http://{ip}:{}", cfg.bind.port());
     let location = format!("{base_url}/device.xml");
@@ -106,29 +128,13 @@ async fn main() -> Result<()> {
     spawn_db_watch(&db_path, state.clone())?;
     tokio::spawn(gena::publish_loop(state.clone()));
 
-    let interfaces = cfg.ssdp_interfaces();
-    tracing::info!(
-        "SSDP announcing on [{}], canonical address {ip}",
-        interfaces
-            .iter()
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    let ssdp_socket = ssdp::bind_socket(&interfaces)?;
-    let ssdp_senders = ssdp::make_senders(&interfaces)?;
     tokio::spawn(ssdp::respond_loop(
-        ssdp_socket.clone(),
+        ssdp::bind_socket()?,
+        cfg.clone(),
         uuid.clone(),
         location.clone(),
     ));
-    tokio::spawn(ssdp::alive_loop(
-        ssdp_senders.clone(),
-        cfg.ssdp_unicast_clients.clone(),
-        uuid.clone(),
-        location.clone(),
-        cfg.ssdp_alive_secs,
-    ));
+    tokio::spawn(ssdp::alive_loop(cfg.clone(), uuid.clone(), location.clone()));
 
     let listener = tokio::net::TcpListener::bind(cfg.bind)
         .await
@@ -165,7 +171,7 @@ async fn main() -> Result<()> {
     if let Some(handle) = tls_handle {
         handle.graceful_shutdown(Some(std::time::Duration::from_secs(5)));
     }
-    ssdp::byebye(&ssdp_senders, &cfg.ssdp_unicast_clients, &uuid, &location).await;
+    ssdp::byebye(&cfg, &uuid, &location).await;
     Ok(())
 }
 

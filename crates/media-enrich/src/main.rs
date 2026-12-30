@@ -213,6 +213,10 @@ struct EnrichSection {
     loudness_min_gain: f64,
     #[serde(default = "default_ffmpeg")]
     ffmpeg_path: String,
+    /// A file holding the TMDB API key and nothing else, for a host whose
+    /// services can't be given environment variables (Windows).
+    #[serde(default)]
+    api_key_file: Option<PathBuf>,
     #[serde(flatten)]
     _rest: std::collections::HashMap<String, toml::Value>,
 }
@@ -342,7 +346,7 @@ fn strip_embedded_titles(config: &ScannerConfig) {
         for entry in WalkDir::new(&root.path)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_entry(|e| !media_db::paths::is_hidden(&e.file_name().to_string_lossy()))
             .flatten()
             .filter(|e| e.file_type().is_file() && is_video(e.path()))
         {
@@ -380,7 +384,7 @@ fn fix_hevc_tags(config: &ScannerConfig, dry_run: bool) {
         for entry in WalkDir::new(&root.path)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_entry(|e| !media_db::paths::is_hidden(&e.file_name().to_string_lossy()))
             .flatten()
             .filter(|e| e.file_type().is_file() && is_video(e.path()))
         {
@@ -490,7 +494,7 @@ fn extract_embedded_subtitles(config: &ScannerConfig, dry_run: bool, captions: &
         for entry in WalkDir::new(&root.path)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_entry(|e| !media_db::paths::is_hidden(&e.file_name().to_string_lossy()))
             .flatten()
             .filter(|e| e.file_type().is_file() && is_video(e.path()))
         {
@@ -575,7 +579,7 @@ fn remove_stale_temps(config: &ScannerConfig) {
             .into_iter()
             // Hidden files are what we're after; hidden directories
             // (.Trash-*, .Spotlight-V100) are not ours to rummage in.
-            .filter_entry(|e| e.file_type().is_file() || !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_entry(|e| e.file_type().is_file() || !media_db::paths::is_hidden(&e.file_name().to_string_lossy()))
             .flatten()
             .filter(|e| e.file_type().is_file() && is_enrich_temp(&e.file_name().to_string_lossy()))
         {
@@ -614,7 +618,7 @@ fn remux_mkv_files(
         let mut paths: Vec<PathBuf> = WalkDir::new(&root.path)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_entry(|e| !media_db::paths::is_hidden(&e.file_name().to_string_lossy()))
             .flatten()
             .filter(|e| e.file_type().is_file())
             .map(|e| e.into_path())
@@ -801,7 +805,7 @@ fn video_files_under(dir: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = WalkDir::new(dir)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_entry(|e| !media_db::paths::is_hidden(&e.file_name().to_string_lossy()))
         .flatten()
         .filter(|e| e.file_type().is_file() && is_loudness_candidate(e.path()))
         .map(|e| e.into_path())
@@ -1006,7 +1010,7 @@ fn embed_sidecar_subtitles(
         for entry in WalkDir::new(&root.path)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_entry(|e| !media_db::paths::is_hidden(&e.file_name().to_string_lossy()))
             .flatten()
             .filter(|e| e.file_type().is_file() && is_video(e.path()))
         {
@@ -1306,7 +1310,7 @@ fn main() -> Result<()> {
         for entry in WalkDir::new(&root.path)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_entry(|e| !media_db::paths::is_hidden(&e.file_name().to_string_lossy()))
             .flatten()
             .filter(|e| e.file_type().is_file() && is_video(e.path()))
         {
@@ -1388,7 +1392,7 @@ fn main() -> Result<()> {
         for entry in WalkDir::new(&root.path)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_entry(|e| !media_db::paths::is_hidden(&e.file_name().to_string_lossy()))
             .flatten()
             .filter(|e| e.file_type().is_file() && is_video(e.path()))
         {
@@ -1586,12 +1590,19 @@ fn main() -> Result<()> {
     let key = args
         .api_key
         .or_else(|| std::env::var("TMDB_API_KEY").ok())
+        .or_else(|| {
+            let path = config.enrich.api_key_file.as_ref()?;
+            std::fs::read_to_string(path)
+                .inspect_err(|err| tracing::warn!("reading the TMDB key from {}: {err}", path.display()))
+                .ok()
+                .map(|key| key.trim().to_string())
+        })
         .filter(|k| !k.is_empty())
         // Patching late ratings in reads only the IMDb dataset.
         .or_else(|| (!tmdb_work).then(String::new));
     let Some(key) = key else {
         bail!(
-            "no TMDB API key: pass --api-key or set TMDB_API_KEY.\n\
+            "no TMDB API key: pass --api-key, set TMDB_API_KEY, or name a file in [enrich] api_key_file.\n\
              Get a free key at https://www.themoviedb.org/settings/api"
         );
     };

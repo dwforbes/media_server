@@ -8,6 +8,9 @@ use crate::schema::{MIGRATIONS, SCHEMA_VERSION};
 /// Default database location: on local disk (not the media volume), since
 /// SQLite WAL locking is unreliable on external/network filesystems.
 pub fn default_db_path() -> std::path::PathBuf {
+    if let (true, Some(data)) = (cfg!(windows), std::env::var_os("ProgramData")) {
+        return Path::new(&data).join(r"MediaServer\library\media.db");
+    }
     #[allow(deprecated)]
     let home = std::env::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
     if cfg!(target_os = "macos") {

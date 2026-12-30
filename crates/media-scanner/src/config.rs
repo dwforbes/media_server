@@ -93,6 +93,10 @@ pub struct EnrichConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub ffmpeg_path: Option<String>,
+    /// Read by media-enrich: a file holding the TMDB API key.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub api_key_file: Option<PathBuf>,
     /// Read by media-enrich: retag hev1 HEVC MP4s as hvc1 (default on).
     /// Accepted here; the scanner does not act on it.
     #[serde(default = "default_true")]
@@ -200,7 +204,7 @@ impl Config {
             .iter()
             .map(|r| {
                 (
-                    r.path.to_string_lossy().trim_end_matches('/').to_string(),
+                    media_db::paths::catalog_root(&r.path),
                     MediaKind::parse(&r.kind).unwrap(),
                 )
             })
