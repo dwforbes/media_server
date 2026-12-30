@@ -171,9 +171,13 @@ if ($folders) {
 $source = $PSScriptRoot
 if (-not (Test-Path (Join-Path $source 'media-server.exe'))) {
     $repo = Split-Path $PSScriptRoot
-    if (-not (Test-Path (Join-Path $repo 'Cargo.toml')) -or -not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-        throw "The programs aren't beside this script, and they can't be built here (that needs the repo and Rust)."
+    if (-not (Test-Path (Join-Path $repo 'Cargo.toml'))) {
+        throw "The programs aren't beside this script, and it isn't in a clone of the repo to build them from."
     }
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        throw 'Rust is needed to build the programs. Get it from https://rustup.rs and accept the Visual Studio parts it offers. Then open a new PowerShell window as administrator and run this again.'
+    }
+    Write-Host 'Building the programs. The first time takes a while.'
     Push-Location $repo
     try { cargo build --release } finally { Pop-Location }
     if ($LASTEXITCODE -ne 0) { throw 'The build failed.' }

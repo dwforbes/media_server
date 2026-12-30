@@ -330,10 +330,28 @@ network shares), the announcer as Local Service.
 | Remove | `-Uninstall`; the catalog and watch history stay |
 
 The settings it writes have enrichment add files beside the videos but never change the
-videos themselves; `media-scanner.example.toml` has the rest. With Rust on the Windows
-box, running the script from a clone of the repo builds the programs there instead. It is
+videos themselves; `media-scanner.example.toml` has the rest. It is
 a server of its own, with its own library, profiles and watch history. A PC that sleeps
 serves nothing until it wakes.
+
+**Without a Mac, from a clone.** The installer builds the programs itself when they aren't
+beside it. That takes Git, ffmpeg and Rust:
+
+1. `winget install Git.Git` and `winget install Gyan.FFmpeg`.
+2. Rust from <https://rustup.rs>. Accept the Visual Studio parts it offers: they hold the
+   linker and the C compiler.
+3. In a new PowerShell window opened as administrator:
+
+```powershell
+git clone https://github.com/dwforbes/media_server.git
+cd media_server
+Set-ExecutionPolicy -Scope Process Bypass -Force
+.\deploy\install-windows.ps1 -Movies 'D:\Movies' -Tv 'D:\TV Shows'
+```
+
+To update: `git pull`, then `.\deploy\install-windows.ps1` with no arguments. Where
+Windows' Smart App Control is on, it can block Rust and these programs, since none of them
+are signed.
 
 ## How the pieces cooperate
 

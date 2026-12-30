@@ -4,7 +4,8 @@ For whoever builds the gateway side. It covers listing the library with its
 season numbers and stream details, and keeping one shared record of who has
 watched what, so a film started on the gateway resumes here and the reverse.
 
-Server: `http://192.168.0.171:8200`. Plain HTTP, no login. Call it from the
+Server: port 8200 on the media server, `http://192.168.0.10:8200` in the examples
+here. Put its real address in place of that one. Plain HTTP, no login. Call it from the
 gateway's backend, not from its web pages: there are no CORS headers, so a
 browser would block the answers.
 
@@ -28,7 +29,7 @@ offline case, and nothing to merge.
 Match people by name, ignoring case (names are unique here). Remember the
 numeric `id` for each match, and check it against `GET /api/watch` now and
 then: a removed profile takes its id with it. People missing here can be added
-at `http://192.168.0.171:8200/profiles`, up to 10 in all.
+at `http://192.168.0.10:8200/profiles`, up to 10 in all.
 
 ## Reading: `GET /api/watch`
 
@@ -42,7 +43,7 @@ Every profile with everything it has watched, latest first.
   "profiles": [
     {
       "id": 1,
-      "name": "Dennis",
+      "name": "Alex",
       "watch": [
         {
           "items": [274], "kind": "tv",
@@ -160,7 +161,7 @@ and episode, and take the new id.
 
 1. Play a film from this library on the gateway for a minute, then stop.
 2. `GET /api/watch` shows it at the top for that person, with the position.
-3. Open `http://192.168.0.171:8200/` as the same person: it is under Continue
+3. Open `http://192.168.0.10:8200/` as the same person: it is under Continue
    watching, and plays from there.
 4. Play on for a minute there, then resume on the gateway: it starts from the
    new place.
