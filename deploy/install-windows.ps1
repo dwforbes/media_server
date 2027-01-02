@@ -17,7 +17,9 @@
   Pressing Enter at every question changes nothing in them. -NoQuestions
   answers that way by itself. -Configure asks again later.
 
-  To update, run it again with no folders and the new programs beside it.
+  To update, run it again with no folders and the new programs beside it,
+  or in the clone after a git pull. Settings, catalog and watch history
+  stay as they are.
   -Uninstall takes everything out except the catalog and watch history.
 
   The programs are the ones beside this script (build-windows.sh makes
@@ -293,6 +295,56 @@ function Remove-Installed {
     }
 }
 
+# Something may hold on to a program for a moment after it has ended, such
+# as a virus scanner.
+function Move-Program([string]$From, [string]$To) {
+    for ($try = 1; $true; $try++) {
+        try {
+            Move-Item -LiteralPath $From -Destination $To -Force
+            return
+        } catch {
+            if ($try -ge 15) { throw }
+            Start-Sleep -Seconds 1
+        }
+    }
+}
+
+# Puts the new programs, which are beside the old, in their place. All of
+# them or none: the server can't read the catalog of another version's
+# scanner.
+function Switch-Programs {
+    $switched = @()
+    try {
+        foreach ($p in $Programs) {
+            $exe = Join-Path $Dir "$p.exe"
+            if (Test-Path -LiteralPath $exe) { Move-Program $exe "$exe.old" }
+            $switched += $exe
+            Move-Program "$exe.new" $exe
+        }
+    } catch {
+        $why = $_
+        foreach ($exe in $switched) {
+            if (Test-Path -LiteralPath "$exe.old") { Move-Program "$exe.old" $exe }
+        }
+        throw $why
+    }
+}
+
+# Where the server listens, which may have been changed: the port, and the
+# address to reach it at from here.
+function Get-Listening {
+    $bind = '0.0.0.0:8200'
+    foreach ($l in @(Get-Content -LiteralPath $ServerConfig -ErrorAction SilentlyContinue)) {
+        if ($l -match '^\s*\[') { break }
+        if ($l -match '^\s*bind\s*=\s*["'']([^"'']+:\d+)["'']') { $bind = $Matches[1] }
+    }
+    $at = $bind.LastIndexOf(':')
+    $ip = $bind.Substring(0, $at)
+    if ($ip -eq '0.0.0.0') { $ip = '127.0.0.1' }
+    if ($ip -eq '[::]') { $ip = '[::1]' }
+    @{ Ip = $ip; Port = [int]$bind.Substring($at + 1) }
+}
+
 # Started at boot, and every five minutes if it isn't running: that brings
 # it back after a crash, and after a "fast startup", which isn't a boot.
 function Install-Task([string]$Task, [string]$About, [string]$Program, [string]$Config, [string]$Log, $Principal, [int]$Priority) {
@@ -338,7 +390,7 @@ function Wait-Page([string]$Url, [string]$Task) {
 
 if ($Uninstall) {
     Remove-Installed
-    $files = @($Programs | ForEach-Object { Join-Path $Dir "$_.exe" }) + $ScannerConfig, $ServerConfig, $RelayConfig
+    $files = @($Programs | ForEach-Object { $exe = Join-Path $Dir "$_.exe"; $exe, "$exe.new", "$exe.old" }) + $ScannerConfig, $ServerConfig, $RelayConfig
     Remove-Item -Path $files -ErrorAction SilentlyContinue
     if ((Test-Path $Dir) -and -not (Get-ChildItem $Dir -Force)) { Remove-Item $Dir }
     Write-Host "Removed. The catalog, watch history and logs are still in $Data"
@@ -468,16 +520,25 @@ foreach ($p in $Programs) {
     if ($LASTEXITCODE -ne 0) { throw "$p.exe does not run on this machine." }
 }
 
-# Stopping a run of enrichment must not lose the rest of its work.
-$enriching = @(Get-Process -Name 'media-enrich' -ErrorAction SilentlyContinue |
-    Where-Object { $_.Path -and (Split-Path $_.Path) -eq $Dir })
-Remove-Installed
-
 New-Item -ItemType Directory -Force -Path $Dir | Out-Null
 foreach ($p in $Programs) {
-    Copy-Item (Join-Path $source "$p.exe") $Dir -Force
-    Unblock-File (Join-Path $Dir "$p.exe")
+    $new = Join-Path $Dir "$p.exe.new"
+    Copy-Item (Join-Path $source "$p.exe") $new -Force
+    Unblock-File $new
 }
+
+Remove-Installed
+$problem = $null
+try { Switch-Programs } catch {
+    if (-not $hasServer -and -not (Test-Path $RelayConfig)) { throw }
+    # What was here runs again, without the new settings: it may not know
+    # them.
+    $problem = $_
+    $key = $scanner = $folders = $Relay = $null
+    $wantServer = $hasServer
+    $wantRelay = Test-Path $RelayConfig
+}
+Remove-Item -Path ($Programs | ForEach-Object { Join-Path $Dir "$_.exe.new"; Join-Path $Dir "$_.exe.old" }) -ErrorAction SilentlyContinue
 
 if ($wantServer) {
     New-Item -ItemType Directory -Force -Path $Library | Out-Null
@@ -488,8 +549,10 @@ if ($wantServer) {
 }
 if ($key) { Write-Text $KeyFile $key }
 if ($scanner) { Write-Text $ScannerConfig $scanner }
-if ($hasServer -and ($Configure -or $enriching)) {
-    # Has the scanner run enrichment though no media is new.
+if ($hasServer) {
+    # Has the scanner run enrichment though no media is new: new programs
+    # may look up more than the old did, the settings may have changed, and
+    # a run may have been stopped halfway.
     Write-Text (Join-Path $Library 'enrich.pending') 'install-windows.ps1'
 }
 if ($folders) {
@@ -520,10 +583,11 @@ if ($wantServer) {
     # what programs normally run at, so that playback doesn't stutter.
     Install-Task 'Media scanner' 'Keeps the media catalog up to date.' 'media-scanner' $ScannerConfig $scannerLog $asMe 7
     Install-Task 'Media server' 'Serves the media to players on the network.' 'media-server' $ServerConfig $serverLog $asMe 5
-    Open-Port 'Media server' 'media-server' TCP 8200
+    $listening = Get-Listening
+    Open-Port 'Media server' 'media-server' TCP $listening.Port
     Open-Port 'Media server' 'media-server' UDP 1900
     Start-ScheduledTask -TaskName 'Media scanner'
-    $server = Wait-Page 'http://127.0.0.1:8200/device.xml' 'Media server'
+    $server = Wait-Page "http://$($listening.Ip):$($listening.Port)/device.xml" 'Media server'
 }
 if ($wantRelay) {
     New-Item -ItemType Directory -Force -Path $RelayData | Out-Null
@@ -541,7 +605,7 @@ if ($wantRelay) {
 Write-Host ''
 if ($wantServer) {
     if ($server -eq 200) {
-        Write-Host "The server is running: http://${env:COMPUTERNAME}:8200/"
+        Write-Host "The server is running: http://${env:COMPUTERNAME}:$($listening.Port)/"
         Write-Host "Titles appear as the first scan reaches them. Its log is $scannerLog"
         if ((Get-ScheduledTask -TaskName 'Media scanner').State -ne 'Running') {
             Write-Warning 'The scanner has stopped. The end of its log:'
@@ -563,3 +627,6 @@ if ($wantRelay) {
     }
 }
 Write-Host 'It all starts by itself when Windows does.'
+if ($problem) {
+    throw "The new programs could not take the place of the old, so the old ones are running again, with the settings they had. Run this again to retry. What went wrong: $problem"
+}

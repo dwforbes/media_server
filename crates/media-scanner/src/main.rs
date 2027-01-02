@@ -53,8 +53,8 @@ fn enrich_command(command: &Path, config: &Path, log_file: Option<&Path>) -> std
 
 /// A file beside the catalog that asks for an enrichment run at startup
 /// even if nothing is new, and is removed once a run has succeeded. The
-/// Windows installer leaves it when it has changed what enrichment does,
-/// or had to stop a run.
+/// Windows installer leaves it on every update: the new programs or
+/// settings may do more, and a run may have been stopped halfway.
 fn enrich_request(db_path: &Path) -> PathBuf {
     db_path.with_file_name("enrich.pending")
 }

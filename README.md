@@ -388,7 +388,7 @@ network shares), the announcer as Local Service.
 |---|---|
 | Programs and settings | `C:\Program Files\MediaServer` (`scanner.toml`, `server.toml`, `announcer.toml`) |
 | Catalog, watch history, logs | `C:\ProgramData\MediaServer` |
-| Update, or apply changed settings | copy the new folder over and run it again with no arguments |
+| Update, or apply changed settings | copy the new folder over and run it again with no arguments, as the account that installed it |
 | Change what may be done to the videos | run it with `-Configure` |
 | Remove | `-Uninstall`; the catalog and watch history stay |
 
@@ -398,8 +398,14 @@ soundtracks), with what it costs in time and space. Enter at every question chan
 in the videos; `-NoQuestions` answers that way unattended. `-Configure` asks again on a
 server that is set up, keeps whatever else is in `scanner.toml`, and starts on the videos
 already there without waiting for new ones. The rest of the settings are in
-`media-scanner.example.toml`. It is
-a server of its own, with its own library, profiles and watch history. A PC that sleeps
+`media-scanner.example.toml`.
+
+An update leaves the settings, catalog and watch history as they are. Everything is built and
+copied over before the server stops, so it is away for seconds, and if the new programs can't
+take the old ones' place the old ones are started again. Enrichment then runs once without
+waiting for new media, for whatever the new version looks up that the old one didn't.
+
+It is a server of its own, with its own library, profiles and watch history. A PC that sleeps
 serves nothing until it wakes.
 
 **Without a Mac, from a clone.** The installer builds the programs itself when they aren't
@@ -420,8 +426,15 @@ Set-ExecutionPolicy -Scope Process Bypass -Force
 .\deploy\install-windows.ps1 -Movies 'D:\Movies' -Tv 'D:\TV Shows'
 ```
 
-To update: `git pull`, then `.\deploy\install-windows.ps1` with no arguments. Where
-Windows' Smart App Control is on, it can block Rust and these programs, since none of them
+To update, in a PowerShell window opened as administrator, in the clone:
+
+```powershell
+git pull
+Set-ExecutionPolicy -Scope Process Bypass -Force
+.\deploy\install-windows.ps1
+```
+
+Where Windows' Smart App Control is on, it can block Rust and these programs, since none of them
 are signed.
 
 ## How the pieces cooperate
