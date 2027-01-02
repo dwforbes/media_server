@@ -229,7 +229,7 @@ fn render_container(
     parent: &str,
     title: &str,
     class: &str,
-    art_item: Option<i64>,
+    picture: Option<String>,
     about: &About,
     base_url: &str,
 ) {
@@ -251,9 +251,10 @@ fn render_container(
     }
     render_series(out, about.series.as_deref(), about.season);
     render_imdb_id(out, about.imdb_id.as_deref());
-    if let Some(art) = art_item {
+    if let Some(path) = picture {
         out.push_str(&format!(
-            r#"<upnp:albumArtURI dlna:profileID="JPEG_TN">{base_url}/art/{art}</upnp:albumArtURI>"#
+            r#"<upnp:albumArtURI dlna:profileID="JPEG_TN">{base_url}{}</upnp:albumArtURI>"#,
+            xml_escape(&path)
         ));
     }
     out.push_str("</container>");
@@ -266,8 +267,8 @@ pub fn render(entries: &[Entry], base_url: &str) -> String {
     );
     for entry in entries {
         match entry {
-            Entry::Container { id, parent, title, class, art_item, about } => {
-                render_container(&mut out, id, parent, title, class, *art_item, about, base_url)
+            Entry::Container { id, parent, title, class, about, .. } => {
+                render_container(&mut out, id, parent, title, class, entry.picture(), about, base_url)
             }
             Entry::Item { id, parent, item } => {
                 render_item(&mut out, id, parent, item, base_url)

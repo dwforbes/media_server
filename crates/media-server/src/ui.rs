@@ -196,14 +196,13 @@ pub fn film_tile(item: &BrowseItem, states: Option<&States>) -> String {
     )
 }
 
-/// A container worth a picture: a series, a season, a franchise, an album.
-pub fn folder_tile(href: &str, art_id: Option<i64>, name: &str, sub: &str) -> String {
-    let art = art_id.map(|id| format!("/art/{id}"));
+/// A container with a picture, or worth one: a series, a genre, an album.
+pub fn folder_tile(href: &str, art: Option<&str>, name: &str, sub: &str) -> String {
     let name_html = xml_escape(name);
     format!(
         "<div class=\"tile\"><a href=\"{href}\" title=\"{name_html}\">{}<span class=\"name\">{name_html}</span></a>\
          <span class=\"sub\">{}</span></div>",
-        art_html(art.as_deref(), name, ""),
+        art_html(art, name, ""),
         xml_escape(sub)
     )
 }

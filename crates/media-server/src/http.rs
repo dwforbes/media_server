@@ -20,7 +20,7 @@ use crate::browse::{self, browse_page, BrowseQuery};
 use crate::objectid::ObjectId;
 use crate::profiles;
 use crate::ui::{self, page_head, PAGE_CLOSE};
-use crate::{soap, tree, xml};
+use crate::{folders, soap, tree, xml};
 
 /// Truncate on a word boundary with an ellipsis. Long synopses are cut
 /// down for the player's hover card and for link-preview descriptions.
@@ -161,7 +161,9 @@ pub struct AppState {
     pub db: tokio::sync::Mutex<Connection>,
     pub update_id: AtomicU32,
     /// Leaf counts per browse container, generation-keyed on update_id.
-    pub counts: std::sync::Mutex<crate::counts::Cache>,
+    pub counts: std::sync::Mutex<crate::counts::Cache<i64>>,
+    /// Pictures for the folders that only sort things.
+    pub studio: folders::Studio,
     pub uuid: String,
     pub friendly_name: String,
     pub base_url: String,
@@ -266,6 +268,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/media/{id}", get(serve_media))
         .route("/art/{id}", get(serve_art))
         .route("/art/{id}/og.jpg", get(serve_art_og))
+        .route("/folder-art/{id}/{file}", get(folders::serve))
         .route("/icon/120.png", get(|State(s): State<Arc<AppState>>| async move { icon_response(s.icon.0.clone()) }))
         .route("/icon/48.png", get(|State(s): State<Arc<AppState>>| async move { icon_response(s.icon.1.clone()) }))
         // Browsers ask for these by convention; same icon as the UPnP device.
@@ -3393,7 +3396,10 @@ async fn browse(state: &AppState, body: &str, update_id: u32) -> Response {
     let conn = state.db.lock().await;
     let (didl_xml, number_returned, total_matches) = if browse_flag == "BrowseMetadata" {
         match tree::browse_metadata(&conn, &oid) {
-            Ok(entry) => (didl::render(&[entry], &state.base_url), 1usize, 1usize),
+            Ok(mut entry) => {
+                folders::decorate_one(state, &conn, &mut entry);
+                (didl::render(&[entry], &state.base_url), 1usize, 1usize)
+            }
             Err(err) => {
                 tracing::debug!("BrowseMetadata {object_id:?} failed: {err:#}");
                 return soap_fault(701, "No such object");
@@ -3401,7 +3407,8 @@ async fn browse(state: &AppState, body: &str, update_id: u32) -> Response {
         }
     } else {
         match tree::browse_children(&conn, &oid, state.recent_count) {
-            Ok(entries) => {
+            Ok(mut entries) => {
+                folders::decorate(state, &conn, &oid, &mut entries);
                 let page = &entries[page_range(starting_index, requested_count, entries.len())];
                 (didl::render(page, &state.base_url), page.len(), entries.len())
             }
@@ -3513,7 +3520,7 @@ async fn cms_control(headers: HeaderMap, _body: String) -> Response {
 
 /// The raw art bytes and their MIME type for an art source. Blocking
 /// (file reads, tag parsing) — call from spawn_blocking.
-fn read_art(source: files::ArtSource) -> anyhow::Result<(Vec<u8>, String)> {
+pub(crate) fn read_art(source: files::ArtSource) -> anyhow::Result<(Vec<u8>, String)> {
     let bytes = match source {
         files::ArtSource::File(path) => sidecar::read_capped(&path, sidecar::MAX_IMAGE)?,
         files::ArtSource::Embedded(media_path) => {
@@ -3536,6 +3543,27 @@ fn read_art(source: files::ArtSource) -> anyhow::Result<(Vec<u8>, String)> {
     Ok((bytes, mime.to_string()))
 }
 
+/// The picture in an image file, if there is one.
+pub(crate) fn decode_art(bytes: &[u8]) -> Option<image::DynamicImage> {
+    // Decode under limits: a crafted poster (a 40000×40000 PNG is a few
+    // KB on disk) must not turn a preview fetch into a multi-GB decode.
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(12_000);
+    limits.max_image_height = Some(12_000);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
+/// Whether the client holds the version with this ETag already.
+pub(crate) fn has_copy(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|t| t.trim() == etag || t.trim() == "*"))
+}
+
 /// Art downscaled for link-preview cards: a JPEG capped at 900px on the
 /// long edge (a 2:3 poster becomes 600×900). Preview scrapers silently
 /// drop images beyond a few hundred KB, which full-size posters routinely
@@ -3543,20 +3571,7 @@ fn read_art(source: files::ArtSource) -> anyhow::Result<(Vec<u8>, String)> {
 /// through unchanged.
 fn og_art(bytes: Vec<u8>, mime: String) -> (Vec<u8>, String) {
     const MAX_EDGE: u32 = 900;
-    // Decode under limits: a crafted poster (a 40000×40000 PNG is a few
-    // KB on disk) must not turn a preview fetch into a multi-GB decode.
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(12_000);
-    limits.max_image_height = Some(12_000);
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    let decoded = image::ImageReader::new(std::io::Cursor::new(&bytes))
-        .with_guessed_format()
-        .ok()
-        .and_then(|mut reader| {
-            reader.limits(limits);
-            reader.decode().ok()
-        });
-    let Some(img) = decoded else {
+    let Some(img) = decode_art(&bytes) else {
         return (bytes, mime);
     };
     let img = if img.width().max(img.height()) > MAX_EDGE {
@@ -3623,11 +3638,7 @@ async fn serve_art_variant(
         "public, max-age=86400, stale-while-revalidate=604800"
     };
     if let Some(etag) = &etag {
-        let matches = request_headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.split(',').any(|t| t.trim() == etag || t.trim() == "*"));
-        if matches {
+        if has_copy(request_headers, etag) {
             return (
                 StatusCode::NOT_MODIFIED,
                 [
@@ -3742,10 +3753,10 @@ async fn serve_media(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn encoded(width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {
+    pub(crate) fn encoded(width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {
         let img = image::DynamicImage::new_rgb8(width, height);
         let mut out = std::io::Cursor::new(Vec::new());
         img.write_to(&mut out, format).unwrap();
@@ -3790,6 +3801,32 @@ mod tests {
     const FILMS: usize = 60;
     const SONGS: usize = 40;
 
+    /// A server's state over a catalog in `dir`.
+    pub(crate) fn state_over(conn: Connection, dir: &std::path::Path) -> Arc<AppState> {
+        Arc::new(AppState {
+            db: tokio::sync::Mutex::new(conn),
+            profiles: std::sync::Mutex::new(crate::profiles::open(&dir.join("media.db")).unwrap()),
+            update_id: AtomicU32::new(1),
+            counts: Default::default(),
+            uuid: String::new(),
+            friendly_name: "Test".into(),
+            base_url: "http://127.0.0.1".into(),
+            icon: Default::default(),
+            recent_count: 25,
+            continue_count: 25,
+            max_profiles: 1,
+            write_limit: Default::default(),
+            ffmpeg: String::new(),
+            ffprobe: String::new(),
+            studio: folders::Studio::new(dir, None),
+            vtt_cache: dir.to_path_buf(),
+            probes: Arc::new(tokio::sync::Semaphore::new(1)),
+            tls: None,
+            subs_inflight: Default::default(),
+            events: Default::default(),
+        })
+    }
+
     /// A server over a library of its own, bigger than one search answer:
     /// the episodes all in one folder, the songs all of one name.
     fn big_library(dir: &std::path::Path) -> Arc<AppState> {
@@ -3823,27 +3860,7 @@ mod tests {
                 .unwrap();
         }
         conn.execute_batch("COMMIT").unwrap();
-        Arc::new(AppState {
-            db: tokio::sync::Mutex::new(conn),
-            profiles: std::sync::Mutex::new(crate::profiles::open(&db_path).unwrap()),
-            update_id: AtomicU32::new(1),
-            counts: Default::default(),
-            uuid: String::new(),
-            friendly_name: "Test".into(),
-            base_url: "http://127.0.0.1".into(),
-            icon: Default::default(),
-            recent_count: 25,
-            continue_count: 25,
-            max_profiles: 1,
-            write_limit: Default::default(),
-            ffmpeg: String::new(),
-            ffprobe: String::new(),
-            vtt_cache: dir.to_path_buf(),
-            probes: Arc::new(tokio::sync::Semaphore::new(1)),
-            tls: None,
-            subs_inflight: Default::default(),
-            events: Default::default(),
-        })
+        state_over(conn, dir)
     }
 
     /// One Search or Browse as a client sends it: the ids in the answer,

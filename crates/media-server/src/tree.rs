@@ -71,6 +71,9 @@ pub enum Entry {
         class: &'static str,
         /// A file id whose /art/{id} image decorates this container.
         art_item: Option<i64>,
+        /// Path of a picture made for it, which goes before that one
+        /// (see folders.rs).
+        picture: Option<String>,
         about: About,
     },
     Item {
@@ -78,6 +81,18 @@ pub enum Entry {
         parent: String,
         item: BrowseItem,
     },
+}
+
+impl Entry {
+    /// Path of the picture a container is shown with.
+    pub fn picture(&self) -> Option<String> {
+        match self {
+            Entry::Container { art_item, picture, .. } => {
+                picture.clone().or_else(|| art_item.map(|id| format!("/art/{id}")))
+            }
+            Entry::Item { .. } => None,
+        }
+    }
 }
 
 fn container(id: &ObjectId, parent: &ObjectId, title: impl Into<String>) -> Entry {
@@ -96,6 +111,7 @@ fn container_class(
         title: title.into(),
         class,
         art_item: None,
+        picture: None,
         about: About::default(),
     }
 }

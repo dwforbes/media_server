@@ -155,7 +155,7 @@ in its `/media/<id>` address. Streams support seeking by byte range.
 | `upnp:episodeNumber` | episode number | `3` |
 | `xbmc:uniqueidentifier` | IMDb id: a film's, an episode's own, or on a series container the series' | `tt0113277` |
 | `dc:language` | audio languages of the best copy, one element each | `en` |
-| `upnp:albumArtURI` | poster | |
+| `upnp:albumArtURI` | poster; on a folder such as a genre, a picture made from its posters, at an address that changes with it | |
 | `res@duration`, `@resolution`, `@size` | the usual | `1:55:06`, `3840x2160` |
 | `res@sampleFrequency`, `@nrAudioChannels`, `@bitsPerSample` | first audio track | `48000`, `6`, `24` |
 | `res@rms:videoCodec`, `@rms:audioCodec` | ffprobe's names | `hevc`, `eac3` |

@@ -18,6 +18,13 @@ friendly_name = "Home Media Server"
 # interfaces explicitly to restrict:
 #ssdp_addrs = ["192.168.1.42", "10.0.0.5"]
 
+# Your own pictures for the folders that only sort things (By Genre, 1990s,
+# a director): a JPEG or PNG named as the folder is, "Crime.jpg", or
+# "Movies/Crime.jpg" for that section's only. The server draws one from the
+# posters inside for every folder without. Defaults to "artwork" beside the
+# catalog.
+#artwork_dir = "/home/pi/artwork"
+
 # How many items each "Recently Added" view lists (Movies, TV Shows, Music).
 recent_count = 25
 

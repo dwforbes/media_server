@@ -25,6 +25,10 @@ pub struct Config {
     /// Optional custom device icon (PNG, ideally 120x120) shown by clients
     /// next to the server name. A built-in icon is used when unset.
     pub icon_png: Option<PathBuf>,
+    /// Images of the user's own for the folders that only sort things,
+    /// named as the folder is ("Crime.jpg"). "artwork" beside the catalog
+    /// when unset.
+    pub artwork_dir: Option<PathBuf>,
     /// How many items the "Recently Added" views list per media type.
     #[serde(default = "default_recent_count")]
     pub recent_count: usize,

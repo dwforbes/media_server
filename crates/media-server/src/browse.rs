@@ -18,7 +18,7 @@ use crate::objectid::ObjectId;
 use crate::profiles::{self, Profile};
 use crate::ui::{self, Hero, Tab};
 use crate::watch::{self, States};
-use crate::{counts, tree};
+use crate::{counts, folders, tree};
 
 #[derive(serde::Deserialize, Default)]
 pub struct BrowseQuery {
@@ -156,6 +156,10 @@ fn browse_link(node: &ObjectId) -> String {
     format!("/browse/{}", node.to_id())
 }
 
+fn art_path(file_id: i64) -> String {
+    format!("/art/{file_id}")
+}
+
 fn joined(parts: impl IntoIterator<Item = Option<String>>) -> String {
     parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
@@ -188,7 +192,7 @@ impl View<'_> {
         let series: String = tv::series_list(self.conn)?
             .into_iter()
             .take(STRIP)
-            .map(|(name, art, year)| self.series_tile(&name, art, year.map(|y| y.to_string()).as_deref()))
+            .map(|(name, art, year)| self.series_tile(&name, art.map(art_path).as_deref(), year.map(|y| y.to_string()).as_deref()))
             .collect();
         let picker = if self.profile.is_none() { watch::home_picker_html(self.state) } else { String::new() };
         let mut main = [
@@ -265,7 +269,7 @@ impl View<'_> {
         Ok(groups
             .iter()
             .map(|(series, eps)| {
-                let art = eps.iter().find(|e| e.has_art).map(|e| e.art_file_id.unwrap_or(e.file_id));
+                let art = eps.iter().find(|e| e.has_art).map(|e| art_path(e.art_file_id.unwrap_or(e.file_id)));
                 let (href, sub) = match eps.as_slice() {
                     [one] => (format!("/item/{}", one.file_id), episode_code(one)),
                     many => {
@@ -273,12 +277,12 @@ impl View<'_> {
                         (href, ui::count(many.len(), "new episode"))
                     }
                 };
-                ui::folder_tile(&href, art, series, &sub)
+                ui::folder_tile(&href, art.as_deref(), series, &sub)
             })
             .collect())
     }
 
-    fn series_tile(&self, name: &str, art: Option<i64>, year: Option<&str>) -> String {
+    fn series_tile(&self, name: &str, art: Option<&str>, year: Option<&str>) -> String {
         let rating = tv::series_info(self.conn, name).ok().flatten().and_then(|m| m.rating);
         ui::folder_tile(
             &browse_link(&ObjectId::TvSeries(name.to_string())),
@@ -412,7 +416,12 @@ impl View<'_> {
             other => other,
         };
         let (mut folders, mut items) = (Vec::new(), Vec::new());
-        for entry in tree::browse_children(self.conn, shown, self.state.recent_count)? {
+        let mut children = tree::browse_children(self.conn, shown, self.state.recent_count)?;
+        // The views of files as they are on disk stay plain lists.
+        if !matches!(shown, ObjectId::Dir { .. } | ObjectId::MoviesFolders | ObjectId::MusicFolders | ObjectId::TvFolders) {
+            folders::decorate(self.state, self.conn, shown, &mut children);
+        }
+        for entry in children {
             match entry {
                 tree::Entry::Item { item, .. } => items.push(item),
                 // The section's other views, which the pills carry.
@@ -540,9 +549,9 @@ impl View<'_> {
     fn folders(&self, entries: &[tree::Entry], leaves: &dyn Fn(&ObjectId) -> Option<i64>) -> String {
         let mut list = Vec::new();
         for entry in entries {
-            if let tree::Entry::Container { id, title, art_item, .. } = entry {
+            if let tree::Entry::Container { id, title, .. } = entry {
                 if let Some(node) = ObjectId::parse(id) {
-                    list.push((node, title.as_str(), *art_item));
+                    list.push((node, title.as_str(), entry.picture()));
                 }
             }
         }
@@ -561,25 +570,29 @@ impl View<'_> {
                 .collect();
             return format!("<ul class=\"index\">{links}</ul>");
         }
-        let square = matches!(list.first(), Some((ObjectId::MusicAlbum { .. }, _, _)));
+        let square = matches!(
+            list.first(),
+            Some((ObjectId::MusicAlbum { .. } | ObjectId::MusicArtist(_) | ObjectId::MusicGenre(_), _, _))
+        );
         let tiles: String = list
             .iter()
             .map(|(node, title, art)| {
+                let art = art.as_deref();
                 let (name, year) = split_year(title);
                 let n = |noun: &str| leaves(node).map(|n| ui::count(n as usize, noun));
                 match node {
-                    ObjectId::TvSeries(series) => self.series_tile(series, *art, year),
+                    ObjectId::TvSeries(series) => self.series_tile(series, art, year),
                     ObjectId::TvSeason { .. } => {
-                        ui::folder_tile(&browse_link(node), *art, name, &joined([year.map(str::to_string), n("episode")]))
+                        ui::folder_tile(&browse_link(node), art, name, &joined([year.map(str::to_string), n("episode")]))
                     }
                     // Among all albums the artist says more than a count.
                     ObjectId::MusicAlbum { artist, .. } if !matches!(self.node, ObjectId::MusicArtist(_)) => {
-                        ui::folder_tile(&browse_link(node), *art, title, artist)
+                        ui::folder_tile(&browse_link(node), art, title, artist)
                     }
-                    ObjectId::MusicAlbum { .. } => {
-                        ui::folder_tile(&browse_link(node), *art, title, &n("song").unwrap_or_default())
+                    ObjectId::MusicAlbum { .. } | ObjectId::MusicArtist(_) | ObjectId::MusicGenre(_) => {
+                        ui::folder_tile(&browse_link(node), art, title, &n("song").unwrap_or_default())
                     }
-                    _ => ui::folder_tile(&browse_link(node), *art, title, &n("film").unwrap_or_default()),
+                    _ => ui::folder_tile(&browse_link(node), art, title, &n("film").unwrap_or_default()),
                 }
             })
             .collect();

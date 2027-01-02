@@ -17,10 +17,40 @@ use crate::http::AppState;
 use crate::objectid::ObjectId;
 use crate::tree::RATING_BUCKETS;
 
+/// Something known of each child of a container, kept per container until
+/// the catalog changes.
 #[derive(Default)]
-pub struct Cache {
+pub struct Cache<V> {
     generation: u32,
-    per_parent: HashMap<String, Arc<HashMap<String, i64>>>,
+    per_parent: HashMap<String, Arc<HashMap<String, V>>>,
+}
+
+impl<V> Cache<V> {
+    pub fn get(
+        &mut self,
+        generation: u32,
+        parent: String,
+        compute: impl FnOnce() -> HashMap<String, V>,
+    ) -> Arc<HashMap<String, V>> {
+        if self.generation != generation {
+            self.per_parent.clear();
+            self.generation = generation;
+        }
+        if let Some(map) = self.per_parent.get(&parent) {
+            return map.clone();
+        }
+        let map = Arc::new(compute());
+        // Only containers with something in them are worth remembering: any
+        // string parses as a series or artist id, so an empty result would
+        // otherwise add an entry per request until the next catalog change.
+        if !map.is_empty() {
+            if self.per_parent.len() >= 4096 {
+                self.per_parent.clear();
+            }
+            self.per_parent.insert(parent, map.clone());
+        }
+        map
+    }
 }
 
 /// Canonical lookup key for a child container. Views grouped
@@ -47,29 +77,12 @@ pub fn for_children(
     parent: &ObjectId,
 ) -> Arc<HashMap<String, i64>> {
     let generation = state.update_id.load(Ordering::Relaxed);
-    let parent_key = parent.to_id();
-    let mut cache = state.counts.lock().unwrap();
-    if cache.generation != generation {
-        cache.per_parent.clear();
-        cache.generation = generation;
-    }
-    if let Some(map) = cache.per_parent.get(&parent_key) {
-        return map.clone();
-    }
-    let map = Arc::new(compute(conn, parent, state.recent_count).unwrap_or_else(|err| {
-        tracing::warn!("counting children of {parent_key}: {err:#}");
-        HashMap::new()
-    }));
-    // Only containers with something to count are worth remembering: any
-    // string parses as a series or artist id, so an empty result would
-    // otherwise add an entry per request until the next catalog change.
-    if !map.is_empty() {
-        if cache.per_parent.len() >= 4096 {
-            cache.per_parent.clear();
-        }
-        cache.per_parent.insert(parent_key, map.clone());
-    }
-    map
+    state.counts.lock().unwrap().get(generation, parent.to_id(), || {
+        compute(conn, parent, state.recent_count).unwrap_or_else(|err| {
+            tracing::warn!("counting children of {}: {err:#}", parent.to_id());
+            HashMap::new()
+        })
+    })
 }
 
 fn compute(

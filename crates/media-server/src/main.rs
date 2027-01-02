@@ -1,7 +1,9 @@
 mod browse;
+mod collage;
 mod config;
 mod counts;
 mod didl;
+mod folders;
 mod gena;
 mod http;
 mod objectid;
@@ -93,6 +95,7 @@ async fn run(args: &Args) -> Result<()> {
         profiles: std::sync::Mutex::new(profiles),
         update_id: AtomicU32::new(1),
         counts: Default::default(),
+        studio: folders::Studio::new(db_path.parent().unwrap_or(std::path::Path::new("")), cfg.artwork_dir.clone()),
         uuid: uuid.clone(),
         friendly_name: cfg.friendly_name.clone(),
         base_url: base_url.clone(),
@@ -230,13 +233,26 @@ fn spawn_db_watch(db_path: &std::path::Path, state: Arc<AppState>) -> Result<()>
     let conn = media_db::open_ro(db_path)?;
     std::thread::spawn(move || {
         let mut last: i64 = -1;
+        // Folder pictures change with the week, which clients learn as
+        // they do any other change.
+        let mut week = 0;
+        let changed = |why: &str| {
+            let id = state.update_id.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::info!("{why}; SystemUpdateID -> {id}");
+            state.events.changed();
+        };
         loop {
+            if week != folders::week() {
+                if week != 0 {
+                    changed("a new week's folder pictures");
+                }
+                week = folders::week();
+                state.studio.prune();
+            }
             match conn.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0)) {
                 Ok(version) => {
                     if last >= 0 && version != last {
-                        let id = state.update_id.fetch_add(1, Ordering::Relaxed) + 1;
-                        tracing::info!("catalog changed; SystemUpdateID -> {id}");
-                        state.events.changed();
+                        changed("catalog changed");
                     }
                     last = version;
                 }

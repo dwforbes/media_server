@@ -126,6 +126,27 @@ downloads), a directory-level `cover.jpg`/`folder.jpg`/`front.jpg` (music), or a
 picture embedded in the audio tags. Adding or changing artwork is picked up by the
 watcher immediately, or by the next reconcile pass.
 
+**Folders that only sort things** (By Genre, 1990s, a director, a music genre, the sections
+themselves) have no art of their own, so the server draws it: up to three posters or album
+covers from the folder, fanned over a blur of the front one, with the folder's name below. A
+folder with no pictures in it gets its name on a plain colour. Each also gets a description,
+such as "95 films, 1941–2026, including The Godfather and Se7en".
+
+- The posters are the best rated dozen's, three at a time, and change every Monday. No
+  film is on two pictures of one listing unless a folder has no other. Recently Added shows
+  the newest.
+- Pictures are drawn when first asked for, two at a time, and kept in `folder-art` beside the
+  catalog for 30 days. Each address changes with its picture, so clients that cache by
+  address never show an old one, and a new week counts as a change of the library.
+- **Your own image** goes first: put a JPEG or PNG named as the folder is into the `artwork`
+  directory beside the catalog (or `artwork_dir` in `media-server.toml`). `Crime.jpg` is for
+  every folder called Crime; `Movies/Crime.jpg`, `TV Shows/4K.jpg` or `Music/Rock.jpg` for
+  that section's only. Case doesn't matter, and a character file names can't have is a `-`.
+  It shows the next time a client lists the folder.
+- Franchises, series, seasons and albums keep the art they have. In the Folders views a
+  directory with one film or series in it has that one's poster, and one with no pictures
+  stays plain; the web pages list directories as text.
+
 ### Enriching genres with media-enrich
 
 Libraries without `.nfo` files or embedded tags have no local source for genres. The
@@ -211,6 +232,7 @@ without opening the file:
 | Where | What | Example |
 |---|---|---|
 | `<dc:description>` | films, episodes, series and seasons: the IMDb rating, the tagline, then the plot | `IMDb 8.3/10 · A Los Angeles crime saga. · Obsessive master thief…` |
+| `<dc:description>` on a folder that sorts things | what is in it | `95 films, 1941–2026, including The Godfather and Se7en` |
 | `<upnp:longDescription>`, `<xbmc:rating>` | the plot alone and the rating alone, where Kodi reads them | `8.3` |
 | `<dc:date>` | an episode's air date or a series' premiere; for the rest the year, as its first day | `2001-03-04`, `1995-01-01` |
 | `<upnp:genre>` | of a film, a track, a series; an episode has its series' | `Crime, Drama` |
@@ -639,8 +661,9 @@ The pages are server-rendered from the same tree UPnP clients browse, at the sam
   added, 4K, each genre and, with a profile, "Not seen" — which adds `?unseen=1` and stays
   on while moving between the pills. Year, decade, director, franchise, rating and folders
   are beside the heading. Any other list of films (a year, a director, search results) is a
-  wall too; a film without a poster keeps its place with its name. Folder views list files
-  a line each, as they are on disk.
+  wall too; a film without a poster keeps its place with its name. Years, decades, directors
+  and ratings are walls of the pictures the server draws for them (see Cover art). Folder
+  views list files a line each, as they are on disk.
 - **Series** is posters again, and a series or season opens on a banner with its plot and a
   Play button that knows where the viewer is ("Resume S02E03", or the next unseen one).
   Episodes are rows; the season × episode ratings grid is at the foot of the series.
