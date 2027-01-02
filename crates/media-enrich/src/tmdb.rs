@@ -5,9 +5,17 @@ use media_db::{Billing, CastMember};
 use serde_json::Value;
 
 const BASE: &str = "https://api.themoviedb.org/3";
+const IMAGES: &str = "https://image.tmdb.org/t/p";
 
 /// Seconds to wait before asking again after a failure that may pass.
 const RETRY_WAITS: [u64; 2] = if cfg!(test) { [0, 0] } else { [2, 10] };
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Person {
+    pub name: String,
+    /// Where TMDB has a photo of them.
+    pub photo: Option<String>,
+}
 
 #[derive(Clone)]
 pub struct MovieInfo {
@@ -16,7 +24,7 @@ pub struct MovieInfo {
     pub year: Option<i64>,
     pub plot: Option<String>,
     pub genres: Vec<String>,
-    pub directors: Vec<String>,
+    pub directors: Vec<Person>,
     pub poster_path: Option<String>,
     pub imdb_id: Option<String>,
     /// TMDB collection ("Harry Potter Collection") — franchise membership.
@@ -108,6 +116,18 @@ fn cast(list: Option<&Value>) -> Vec<CastMember> {
         .collect()
 }
 
+/// The directors among a film's credits.
+fn directors(credits: Option<&Value>) -> Vec<Person> {
+    credits
+        .and_then(|c| c.get("crew"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|p| p.get("job").and_then(Value::as_str) == Some("Director"))
+        .filter_map(|p| Some(Person { name: text(p, "name")?, photo: text(p, "profile_path") }))
+        .collect()
+}
+
 fn first_studios(mut studios: Vec<String>) -> Vec<String> {
     studios.truncate(Billing::MAX_STUDIOS);
     studios
@@ -135,6 +155,7 @@ fn series_billing(details: &Value, country: &str) -> Billing {
 pub struct Tmdb {
     client: reqwest::blocking::Client,
     base: String,
+    images: String,
     key: String,
     /// A TMDB "API Read Access Token" (v4, a JWT) goes in the Authorization
     /// header; a classic v3 key goes in the api_key query parameter.
@@ -152,6 +173,7 @@ impl Tmdb {
                 .build()
                 .expect("building HTTP client"),
             base: BASE.to_string(),
+            images: IMAGES.to_string(),
             key,
             bearer,
             country: country.trim().to_uppercase(),
@@ -254,17 +276,6 @@ impl Tmdb {
         else {
             return Ok(None);
         };
-        let directors = details
-            .pointer("/credits/crew")
-            .and_then(|c| c.as_array())
-            .map(|crew| {
-                crew.iter()
-                    .filter(|p| p.get("job").and_then(Value::as_str) == Some("Director"))
-                    .filter_map(|p| p.get("name").and_then(Value::as_str))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
         let imdb_id = details
             .get("imdb_id")
             .or_else(|| details.pointer("/external_ids/imdb_id"))
@@ -295,7 +306,7 @@ impl Tmdb {
                 .map(str::to_string),
             genres: names(&details, "genres"),
             billing: movie_billing(&details, &self.country),
-            directors,
+            directors: directors(details.get("credits")),
             poster_path: details
                 .get("poster_path")
                 .and_then(Value::as_str)
@@ -303,6 +314,12 @@ impl Tmdb {
             imdb_id,
             collection,
         }))
+    }
+
+    /// The directors of a film, by its TMDB id; none when TMDB has no such
+    /// film (any more).
+    pub fn movie_directors(&self, tmdb_id: i64) -> Result<Vec<Person>> {
+        Ok(directors(self.get_opt(&format!("/movie/{tmdb_id}/credits"), &[])?.as_ref()))
     }
 
     /// A series by the id its tvshow.nfo has, so that a sidecar rewritten
@@ -404,19 +421,28 @@ impl Tmdb {
 
     /// Download a poster (w500 rendition, ~500x750) to `dest`.
     pub fn download_poster(&self, poster_path: &str, dest: &std::path::Path) -> Result<()> {
-        let url = format!("https://image.tmdb.org/t/p/w500{poster_path}");
-        // A w500 poster is ~50 KB; read no more than this from the CDN.
-        const MAX_POSTER_BYTES: u64 = 16 * 1024 * 1024;
+        self.download("w500", poster_path, dest)
+    }
+
+    /// Download a photo of somebody (h632 rendition, 421x632) to `dest`.
+    pub fn download_portrait(&self, photo_path: &str, dest: &std::path::Path) -> Result<()> {
+        self.download("h632", photo_path, dest)
+    }
+
+    fn download(&self, size: &str, path: &str, dest: &std::path::Path) -> Result<()> {
+        let url = format!("{}/{size}{path}", self.images);
+        // These are ~50 KB; read no more than this from the CDN.
+        const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
         use std::io::Read;
         let mut bytes = Vec::new();
         self.client
             .get(url)
             .send()
-            .context("downloading poster")?
+            .context("downloading an image")?
             .error_for_status()?
-            .take(MAX_POSTER_BYTES)
+            .take(MAX_IMAGE_BYTES)
             .read_to_end(&mut bytes)
-            .context("reading poster")?;
+            .context("reading an image")?;
         media_db::sidecar::write_atomic(dest, &bytes)
             .with_context(|| format!("writing {}", dest.display()))?;
         Ok(())
@@ -439,17 +465,18 @@ impl Tmdb {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
     /// A Tmdb that talks to this machine, where each connection gets the
     /// next of `answers`; joining the thread gives the paths asked for.
-    fn stand_in(answers: Vec<(u16, Value)>) -> (Tmdb, std::thread::JoinHandle<Vec<String>>) {
+    pub(crate) fn stand_in(answers: Vec<(u16, Value)>) -> (Tmdb, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut tmdb = Tmdb::new("key".into(), "us");
         tmdb.base = format!("http://{}", listener.local_addr().unwrap());
+        tmdb.images = tmdb.base.clone();
         let asked = std::thread::spawn(move || {
             let mut paths = Vec::new();
             for (status, body) in answers {

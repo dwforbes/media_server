@@ -1,6 +1,7 @@
 mod imdb;
 mod loudness;
 mod loudness_state;
+mod portraits;
 mod remux;
 mod captions_state;
 mod subtitles;
@@ -43,7 +44,7 @@ struct Args {
     /// Show what would happen without any network calls or writes.
     #[arg(long)]
     dry_run: bool,
-    /// Skip downloading poster images.
+    /// Skip downloading posters and the directors' portraits.
     #[arg(long)]
     no_posters: bool,
     /// Skip IMDb ratings.
@@ -282,6 +283,7 @@ struct NfoProbe {
     /// `<uniqueid type="imdb">`, when non-empty: lets a sidecar written
     /// before IMDb had rated the title pick its rating up later.
     imdb_id: Option<String>,
+    directors: Vec<String>,
 }
 
 impl NfoProbe {
@@ -321,7 +323,22 @@ fn nfo_state(nfo_path: &Path) -> NfoProbe {
         has_billing: text.contains("<mpaa>"),
         tmdb_id: tmdb_uniqueid(&text),
         imdb_id: uniqueid(&text, "imdb").map(str::to_string),
+        directors: directors(&text),
     }
+}
+
+/// The names in a sidecar's <director> elements.
+fn directors(text: &str) -> Vec<String> {
+    text.split("<director")
+        .skip(1)
+        .filter_map(|rest| {
+            // Attributes are allowed; "<directors>" is another element.
+            let (attributes, rest) = rest.split_once('>')?;
+            (attributes.is_empty() || attributes.starts_with(char::is_whitespace)).then_some(())?;
+            let name = xml_unescape(rest.split_once("</director>")?.0.trim());
+            (!name.is_empty()).then_some(name)
+        })
+        .collect()
 }
 
 /// The numeric value of `<uniqueid type="tmdb" ...>NNN</uniqueid>`, if
@@ -1374,6 +1391,7 @@ fn main() -> Result<()> {
     let mut up_to_date = 0usize;
     let mut skipped_handwritten = 0usize;
     let mut pinned = 0usize;
+    let mut portraits = portraits::Portraits::new(&state_dir, args.refresh);
     for root in config.roots.iter().filter(|r| r.kind == "movies") {
         if !root.path.is_dir() {
             tracing::warn!("movies root {} not accessible; skipping", root.path.display());
@@ -1416,6 +1434,9 @@ fn main() -> Result<()> {
             let write_poster = !args.no_posters
                 && (!poster_path_for(&path).exists()
                     || (args.refresh && state == NfoState::Generated));
+            if let Some(id) = probe.tmdb_id.filter(|_| !args.no_posters) {
+                portraits.film(id, probe.directors);
+            }
             if write_nfo || write_poster {
                 tasks.push(Task { path, write_nfo, write_poster, tmdb_id: probe.tmdb_id });
             } else if state != NfoState::HandWritten || args.force {
@@ -1621,6 +1642,10 @@ fn main() -> Result<()> {
         tv_up_to_date,
         unrated.len()
     );
+    let faceless = portraits.missing().len();
+    if faceless > 0 {
+        println!("portraits: {faceless} missing");
+    }
 
     if args.dry_run {
         for task in &tasks {
@@ -1665,7 +1690,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let tmdb_work = !tasks.is_empty() || !series_plans.is_empty();
-    if !tmdb_work && unrated.is_empty() {
+    if !tmdb_work && unrated.is_empty() && faceless == 0 {
         return Ok(());
     }
 
@@ -1680,7 +1705,8 @@ fn main() -> Result<()> {
                 .map(|key| key.trim().to_string())
         })
         .filter(|k| !k.is_empty())
-        // Patching late ratings in reads only the IMDb dataset.
+        // Patching late ratings in reads only the IMDb dataset, and the
+        // portraits are no reason to fail a library that has no key.
         .or_else(|| (!tmdb_work).then(String::new));
     let Some(key) = key else {
         bail!(
@@ -1688,6 +1714,10 @@ fn main() -> Result<()> {
              Get a free key at https://www.themoviedb.org/settings/api"
         );
     };
+    let keyless = key.is_empty();
+    if keyless && faceless > 0 {
+        println!("portraits: left out, as there is no TMDB API key");
+    }
     let country = config.enrich.certificate_country.as_deref().unwrap_or("US");
     let mut tmdb = tmdb::Tmdb::new(key, country);
 
@@ -1711,6 +1741,9 @@ fn main() -> Result<()> {
         };
         match lookup {
             Ok(Some(info)) => {
+                if !args.no_posters {
+                    portraits.learn(&info.directors);
+                }
                 if task.write_nfo {
                     let imdb_id = info.imdb_id.clone();
                     pending_nfos.push((task.path.with_extension("nfo"), info.clone(), imdb_id));
@@ -1804,6 +1837,14 @@ fn main() -> Result<()> {
     if let Some(err) = failed {
         return Err(err);
     }
+    // A decoration: failing at it ends the run as failed, to be tried
+    // again, but the series have their turn first.
+    let (portraits_written, outcome) = if keyless {
+        (0, Ok(()))
+    } else {
+        portraits.fetch(&tmdb, Duration::from_millis(args.delay_ms))
+    };
+    failed = outcome.err();
 
     // Episode .nfo writes are deferred like the movies': imdb ids are
     // collected first, then one pass over the (cached) ratings dataset
@@ -2002,7 +2043,7 @@ fn main() -> Result<()> {
     }
 
     println!(
-        "\ndone: {nfos_written} .nfo files, {posters_written} posters written, {} without a match",
+        "\ndone: {nfos_written} .nfo files, {posters_written} posters and {portraits_written} portraits written, {} without a match",
         not_found.len()
     );
     if !not_found.is_empty() {
@@ -2038,6 +2079,15 @@ fn xml_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
 }
 
 /// The billing in Kodi's elements. <mpaa> is always present (possibly
@@ -2154,7 +2204,7 @@ fn render_nfo(info: &tmdb::MovieInfo, rating: Option<f64>, imdb_id: Option<&str>
         out.push_str(&format!("  <genre>{}</genre>\n", xml_escape(genre)));
     }
     for director in &info.directors {
-        out.push_str(&format!("  <director>{}</director>\n", xml_escape(director)));
+        out.push_str(&format!("  <director>{}</director>\n", xml_escape(&director.name)));
     }
     out.push_str(&billing_lines(&info.billing));
     // The set (TMDB collection) and imdb uniqueid are always written,
@@ -2219,6 +2269,15 @@ mod tests {
         assert_eq!(nothing, "  <mpaa></mpaa>\n");
         assert!(probe(&nothing).has_billing, "TMDB had none: don't ask again");
         assert!(!probe("<tvshow><title>x</title><plot>p</plot></tvshow>").has_billing);
+    }
+
+    #[test]
+    fn directors_are_read_back_as_they_were_written() {
+        assert!(directors("<movie><title>x</title><director></director><directors>x</directors></movie>").is_empty());
+        let text = "<director>Joel Coen</director>\n<director tmdbid=\"1\"> A &amp;lt; B </director><director>cut";
+        assert_eq!(directors(text), ["Joel Coen", "A &lt; B"]);
+        let odd = "Q & \"Z\" <i>";
+        assert_eq!(directors(&format!("<director>{}</director>", xml_escape(odd))), [odd]);
     }
 
     #[test]

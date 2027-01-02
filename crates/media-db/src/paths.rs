@@ -29,6 +29,21 @@ fn trimmed(root: &str, separator: char) -> String {
     trimmed.to_string()
 }
 
+/// Where photos of people are kept, beside the catalog, named with
+/// `file_name_for`: media-enrich puts them there and the server shows them.
+pub const PORTRAITS: &str = "portraits";
+
+/// A name as a file can have it on any system, without an extension: a '-'
+/// for each character some of them don't allow. None if it can't be one.
+pub fn file_name_for(name: &str) -> Option<String> {
+    let name: String = name
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() || r#"/\:*?"<>|"#.contains(c) { '-' } else { c })
+        .collect();
+    (!name.is_empty() && name.len() <= 200).then_some(name)
+}
+
 /// A file or folder no walk should enter or list: hidden ones, and those
 /// at the top of a Windows drive, one of which holds deleted videos.
 pub fn is_hidden(name: &str) -> bool {
@@ -40,6 +55,15 @@ pub fn is_hidden(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn any_name_can_be_a_file_name_or_is_none() {
+        assert_eq!(file_name_for(" Arthur Rankin Jr. ").as_deref(), Some("Arthur Rankin Jr."));
+        assert_eq!(file_name_for("../a\\b:c\n?").as_deref(), Some("..-a-b-c--"));
+        assert_eq!(file_name_for("是枝裕和").as_deref(), Some("是枝裕和"));
+        assert_eq!(file_name_for("  "), None);
+        assert_eq!(file_name_for(&"é".repeat(101)), None);
+    }
 
     #[test]
     fn both_systems_give_the_same_names() {

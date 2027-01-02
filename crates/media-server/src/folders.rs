@@ -6,7 +6,8 @@
 //!
 //! Which posters: the best rated, another few each week, and no film twice
 //! among the folders listed together. "Recently Added" has the newest. An
-//! image of the user's own, in the artwork folder, goes before all that.
+//! image of the user's own, in the artwork folder, goes before all that,
+//! and a director's portrait, which media-enrich fetches, before the films.
 //!
 //! A picture is drawn when first asked for and kept on disk. Its address
 //! carries a version made from everything that is on it, so players may
@@ -24,7 +25,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use media_db::queries::art::{self, Work, Works};
 use media_db::queries::{files, movies, music, tv};
-use media_db::{BrowseItem, MediaKind};
+use media_db::{paths, BrowseItem, MediaKind};
 use rusqlite::Connection;
 
 use crate::collage::{self, Shape, FAN};
@@ -45,6 +46,8 @@ pub struct Studio {
     drawn: PathBuf,
     /// Where the user's own are.
     own: PathBuf,
+    /// Where the directors' portraits are.
+    portraits: PathBuf,
     /// Each drawing holds a few decoded posters, and takes a core.
     drawing: tokio::sync::Semaphore,
 }
@@ -58,8 +61,16 @@ impl Studio {
             plans: Default::default(),
             drawn,
             own: own.unwrap_or_else(|| beside.join("artwork")),
+            portraits: beside.join(paths::PORTRAITS),
             drawing: tokio::sync::Semaphore::new(2),
         }
+    }
+
+    /// When the last of the portraits came, if no more have for a while:
+    /// they come without a change of the catalog, one by one.
+    pub fn portraits_since(&self) -> Option<SystemTime> {
+        let last = std::fs::metadata(&self.portraits).and_then(|m| m.modified()).ok()?;
+        last.elapsed().is_ok_and(|age| age > Duration::from_secs(20)).then_some(last)
     }
 
     /// Delete the drawings that have had their time.
@@ -87,6 +98,8 @@ fn week_of(since_1970: Duration) -> u64 {
 #[derive(Clone, Debug, Default)]
 pub struct Folder {
     title: String,
+    /// Goes in front of the pictures.
+    portrait: Option<Image>,
     /// Files whose art is on the picture, and its versions; front first.
     pictures: Vec<(i64, i64)>,
     about: Option<String>,
@@ -98,12 +111,22 @@ pub struct Folder {
 
 impl Folder {
     fn version(&self) -> String {
-        let of = format!("{} {:?} {:?} {}", collage::STYLE, self.shape, self.pictures, self.title);
-        digest(&of)
+        let portrait = self.portrait.as_ref().map_or("", |p| &p.version);
+        digest(&format!("{} {:?} {portrait} {:?} {}", collage::STYLE, self.shape, self.pictures, self.title))
     }
 
     fn drawable(&self) -> bool {
-        self.fanned && (!self.pictures.is_empty() || collage::can_write(&self.title))
+        self.fanned && (self.portrait.is_some() || !self.pictures.is_empty() || collage::can_write(&self.title))
+    }
+
+    /// With the portrait there is of a director, by now.
+    fn with_portrait(&self, portraits: &HashMap<String, Image>) -> Folder {
+        let mut folder = self.clone();
+        folder.portrait = file_key(&folder.title).and_then(|name| portraits.get(&name)).cloned();
+        if folder.portrait.is_some() {
+            folder.pictures.truncate(FAN - 1);
+        }
+        folder
     }
 }
 
@@ -113,18 +136,23 @@ fn digest(of: &str) -> String {
     hash.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// An image the user put in the artwork folder.
-#[derive(Clone)]
-struct Own {
+/// A title as a file name in lower case, which is how images are found.
+fn file_key(title: &str) -> Option<String> {
+    paths::file_name_for(title).map(|name| name.to_lowercase())
+}
+
+/// An image file put on disk for a folder.
+#[derive(Clone, Debug)]
+struct Image {
     path: PathBuf,
     version: String,
 }
 
-/// The user's images by lower-case name without extension, those in a
-/// folder under it as "folder/name". Read each time: it is a small folder
-/// on a local disk, and a new image should show without a restart.
-fn own_images(dir: &Path) -> HashMap<String, Own> {
-    fn read(dir: &Path, prefix: &str, out: &mut HashMap<String, Own>) {
+/// The images in a directory by lower-case name without extension, those
+/// in a directory under it as "directory/name". Read each time: it is
+/// small and on a local disk, and a new image should show at once.
+fn images_in(dir: &Path) -> HashMap<String, Image> {
+    fn read(dir: &Path, prefix: &str, out: &mut HashMap<String, Image>) {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
             // Followed through links, unlike DirEntry::metadata.
@@ -136,7 +164,7 @@ fn own_images(dir: &Path) -> HashMap<String, Own> {
                 }
             } else if matches!(part(path.extension()).as_str(), "jpg" | "jpeg" | "png") {
                 let version = digest(&format!("{} {} {:?}", path.display(), meta.len(), meta.modified().ok()));
-                out.insert(format!("{prefix}{}", part(path.file_stem())), Own { path, version });
+                out.insert(format!("{prefix}{}", part(path.file_stem())), Image { path, version });
             }
         }
     }
@@ -147,12 +175,8 @@ fn own_images(dir: &Path) -> HashMap<String, Own> {
 
 /// The user's image for a folder: of its section first ("Movies/Crime"),
 /// else any folder's of that name ("Crime").
-fn own_for<'a>(images: &'a HashMap<String, Own>, id: &str, title: &str) -> Option<&'a Own> {
-    if images.is_empty() {
-        return None;
-    }
-    // Characters a file name can't have on some system or other.
-    let name = title.to_lowercase().replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "-");
+fn own_for<'a>(images: &'a HashMap<String, Image>, id: &str, title: &str) -> Option<&'a Image> {
+    let name = file_key(title).filter(|_| !images.is_empty())?;
     let section = match id.split_once(':') {
         Some(("mv", _)) => "movies/",
         Some(("mu", _)) => "music/",
@@ -182,13 +206,15 @@ fn dress(state: &AppState, plan: &HashMap<String, Folder>, entries: &mut [Entry]
     if plan.is_empty() {
         return;
     }
-    let images = own_images(&state.studio.own);
+    let images = images_in(&state.studio.own);
+    let portraits = portraits_for(state, plan.keys().next());
     for entry in entries {
         let Entry::Container { id, title, art_item, picture, about, .. } = entry else { continue };
         let Some(folder) = plan.get(id.as_str()) else { continue };
         if about.plot.is_none() {
             about.plot = folder.about.clone();
         }
+        let folder = folder.with_portrait(&portraits);
         if let Some(own) = own_for(&images, id, title) {
             *picture = Some(address(id, &own.version));
         } else if folder.drawable() {
@@ -196,6 +222,15 @@ fn dress(state: &AppState, plan: &HashMap<String, Folder>, entries: &mut [Entry]
         } else {
             *art_item = art_item.or(folder.pictures.first().map(|(file, _)| *file));
         }
+    }
+}
+
+/// The portraits there are, when the folders are directors', which one of
+/// their ids tells.
+fn portraits_for(state: &AppState, id: Option<&String>) -> HashMap<String, Image> {
+    match id.and_then(|id| ObjectId::parse(id)) {
+        Some(ObjectId::MoviesDirector(_)) => images_in(&state.studio.portraits),
+        _ => HashMap::new(),
     }
 }
 
@@ -280,6 +315,7 @@ fn work_out(
             let fanned = !on_disk || (pool.works.len() > 1 && !picks.is_empty());
             let folder = Folder {
                 title: titles[&pool.id].clone(),
+                portrait: None,
                 pictures: picks.iter().filter_map(|w| works.list[*w].art).collect(),
                 about: if on_disk && pool.works.len() == 1 { None } else { describe(&works.list, &pool.works, &picks) },
                 shape: Shape { square: covers && *parent != ObjectId::Root, covers },
@@ -532,10 +568,10 @@ fn passing(bytes: Vec<u8>) -> Response {
     ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-store")], bytes).into_response()
 }
 
-fn find(state: &AppState, conn: &Connection, node: &ObjectId) -> Option<(Folder, Option<Own>)> {
+fn find(state: &AppState, conn: &Connection, node: &ObjectId) -> Option<(Folder, Option<Image>)> {
     let Ok(Entry::Container { id, parent, .. }) = tree::browse_metadata(conn, node) else { return None };
-    let folder = plan(state, conn, &ObjectId::parse(&parent)?, None).get(&id)?.clone();
-    let own = own_for(&own_images(&state.studio.own), &id, &folder.title).cloned();
+    let folder = plan(state, conn, &ObjectId::parse(&parent)?, None).get(&id)?.with_portrait(&portraits_for(state, Some(&id)));
+    let own = own_for(&images_in(&state.studio.own), &id, &folder.title).cloned();
     (own.is_some() || folder.drawable()).then_some((folder, own))
 }
 
@@ -557,7 +593,8 @@ async fn drawn(state: &AppState, folder: &Folder) -> Option<(Vec<u8>, bool)> {
     }
     let sources: Vec<_> = {
         let conn = state.db.lock().await;
-        folder.pictures.iter().map(|(file, _)| files::art_source(&conn, *file)).collect()
+        let portrait = folder.portrait.iter().map(|p| Ok(Some(files::ArtSource::File(p.path.clone()))));
+        portrait.chain(folder.pictures.iter().map(|(file, _)| files::art_source(&conn, *file))).collect()
     };
     let folder = folder.clone();
     let task = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, bool)> {
@@ -608,6 +645,7 @@ fn keep(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::Rgb;
     use media_db::{Billing, TechInfo};
 
     fn works(ratings: &[Option<f64>]) -> Vec<Work> {
@@ -685,14 +723,15 @@ mod tests {
         assert_eq!(about(&films, &[0, 1, 2, 3], &[]).unwrap(), "4 albums");
     }
 
-    /// Two thrillers and a comedy, with posters but for the comedy.
+    /// Two thrillers and a comedy, with posters but for the comedy. The
+    /// first has a director.
     fn library(dir: &Path) -> Arc<AppState> {
         let _ = std::fs::remove_dir_all(dir);
         let media = dir.join("films");
         std::fs::create_dir_all(media.join("Heat")).unwrap();
         let mut conn = media_db::open_rw(&dir.join("media.db")).unwrap();
         let root = files::sync_roots(&conn, &[(media.to_string_lossy().into_owned(), MediaKind::Movies)]).unwrap()[0].id;
-        let mut shade = 0;
+        let (mut shade, directors) = (0, ["Mann: \"M\"".to_string()]);
         for (path, title, year, genre, rating) in [
             ("Heat/Heat.mp4", "Heat", 1995, "Thriller", 8.3),
             ("Ronin.mp4", "Ronin", 1998, "Thriller", 7.2),
@@ -701,7 +740,7 @@ mod tests {
             let id = files::upsert_pending(&conn, root, path, 1, 1, MediaKind::Movies, "video/mp4").unwrap();
             movies::finalize_movie(
                 &mut conn, id, &TechInfo::default(), title, title, Some(year), Some(rating), None, None, None,
-                &[genre.into()], &[], &Billing::default(),
+                &[genre.into()], if title == "Heat" { &directors } else { &[] }, &Billing::default(),
             )
             .unwrap();
             if genre == "Thriller" {
@@ -809,6 +848,33 @@ mod tests {
         std::fs::rename(&away, &here).unwrap();
         let (status, caching, _, with) = fetch(&state, &fan, None).await;
         assert!(status == 200 && caching.contains("immutable") && with != without);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_director_is_shown_as_soon_as_there_is_a_portrait() {
+        let dir = std::env::temp_dir().join(format!("folder-art-portrait-test-{}", std::process::id()));
+        let state = library(&dir);
+        let shown = || async { listed(&state, &ObjectId::MoviesByDirector).await[0].1.clone().unwrap() };
+        let without = shown().await;
+        let (_, _, _, film) = fetch(&state, &without, None).await;
+        std::fs::create_dir_all(dir.join("portraits")).unwrap();
+        // That TMDB had none is not a picture of anybody.
+        std::fs::write(dir.join("portraits/Mann- -M-.none"), "").unwrap();
+        assert_eq!(shown().await, without);
+        image::RgbImage::from_pixel(42, 63, image::Rgb([220, 40, 40])).save(dir.join("portraits/Mann- -M-.jpg")).unwrap();
+        let with = shown().await;
+        assert_ne!(with, without);
+        let (status, caching, _, face) = fetch(&state, &with, None).await;
+        assert!(status == 200 && caching.contains("immutable") && face != film);
+        let Rgb([r, g, b]) = *image::load_from_memory(&face).unwrap().to_rgb8().get_pixel(250, 380);
+        assert!(r > 180 && g < 80 && b < 80, "not in front: {r} {g} {b}");
+        // Only directors have one, whatever else goes by the name.
+        std::fs::copy(dir.join("portraits/Mann- -M-.jpg"), dir.join("portraits/Thriller.jpg")).unwrap();
+        let genre = || async { listed(&state, &ObjectId::MoviesByGenre).await[1].1.clone().unwrap() };
+        let before = genre().await;
+        std::fs::remove_file(dir.join("portraits/Thriller.jpg")).unwrap();
+        assert_eq!(genre().await, before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

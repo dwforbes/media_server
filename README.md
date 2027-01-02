@@ -143,6 +143,8 @@ such as "95 films, 1941–2026, including The Godfather and Se7en".
   every folder called Crime; `Movies/Crime.jpg`, `TV Shows/4K.jpg` or `Music/Rock.jpg` for
   that section's only. Case doesn't matter, and a character file names can't have is a `-`.
   It shows the next time a client lists the folder.
+- A **director** has their portrait in front of their films, once media-enrich has fetched
+  it (see below); one TMDB has no photo of has the films alone.
 - Franchises, series, seasons and albums keep the art they have. In the Folders views a
   directory with one film or series in it has that one's poster, and one with no pictures
   stays plain; the web pages list directories as text.
@@ -178,6 +180,15 @@ episodes. Certificates are the United States' unless `certificate_country` in `[
 names another country; changing it later takes a `--refresh`. Nothing is made up from
 another country's: a film never rated in yours has none. Sidecars written by hand or by
 other tools are read for the same elements.
+
+**Directors' portraits** are fetched from TMDB as well, for the server to put on their
+folders, into `portraits` beside the catalog (`Ang Lee.jpg`). Whose photo it is comes from the
+credits of a film of theirs, never from a search for the name. Films enriched in the same run
+bring their directors along; for the rest it takes one call for each film with a director
+still missing, and the photo itself. An empty `NAME.none` says TMDB has none, and is asked
+about again after 90 days. Clients learn of new portraits by themselves. `--no-posters` skips
+them, as does having no TMDB key; `--refresh` fetches them all again, and a picture of your
+own in `artwork` goes first.
 
 **Automatic enrichment**: with an `[enrich]` section in `media-scanner.toml`, the
 scanner daemon runs media-enrich itself whenever new media is catalogued — debounced

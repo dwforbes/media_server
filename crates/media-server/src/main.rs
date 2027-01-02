@@ -236,6 +236,7 @@ fn spawn_db_watch(db_path: &std::path::Path, state: Arc<AppState>) -> Result<()>
         // Folder pictures change with the week, which clients learn as
         // they do any other change.
         let mut week = 0;
+        let mut portraits = state.studio.portraits_since();
         let changed = |why: &str| {
             let id = state.update_id.fetch_add(1, Ordering::Relaxed) + 1;
             tracing::info!("{why}; SystemUpdateID -> {id}");
@@ -248,6 +249,11 @@ fn spawn_db_watch(db_path: &std::path::Path, state: Arc<AppState>) -> Result<()>
                 }
                 week = folders::week();
                 state.studio.prune();
+            }
+            let since = state.studio.portraits_since();
+            if since.is_some() && since != portraits {
+                portraits = since;
+                changed("new portraits");
             }
             match conn.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0)) {
                 Ok(version) => {
