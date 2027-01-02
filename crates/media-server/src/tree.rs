@@ -44,6 +44,21 @@ fn rating_bucket_items(conn: &Connection, bucket: usize) -> Result<Vec<media_db:
 }
 const CLASS_ALBUM: &str = "object.container.album.musicAlbum";
 
+/// What is known of the thing a container stands for: a series, a season
+/// or an album. Empty for the containers that only sort things.
+#[derive(Default)]
+pub struct About {
+    pub imdb_id: Option<String>,
+    pub plot: Option<String>,
+    pub rating: Option<f64>,
+    /// ISO, or the year alone.
+    pub date: Option<String>,
+    /// The series' name as it is, without the year the title carries.
+    pub series: Option<String>,
+    pub season: Option<i64>,
+    pub artist: Option<String>,
+}
+
 /// One DIDL-Lite entry, fully resolved (ids as strings, parent included).
 pub enum Entry {
     Container {
@@ -53,8 +68,7 @@ pub enum Entry {
         class: &'static str,
         /// A file id whose /art/{id} image decorates this container.
         art_item: Option<i64>,
-        /// The IMDb id of what the container stands for (a series).
-        imdb_id: Option<String>,
+        about: About,
     },
     Item {
         id: String,
@@ -79,7 +93,7 @@ fn container_class(
         title: title.into(),
         class,
         art_item: None,
-        imdb_id: None,
+        about: About::default(),
     }
 }
 
@@ -90,7 +104,14 @@ fn with_art(mut entry: Entry, art: Option<i64>) -> Entry {
     entry
 }
 
-/// A series container, wearing its tvshow.nfo's IMDb id.
+fn with_about(mut entry: Entry, known: About) -> Entry {
+    if let Entry::Container { about, .. } = &mut entry {
+        *about = known;
+    }
+    entry
+}
+
+/// A series container, with what its tvshow.nfo says of it.
 fn series_container(
     conn: &Connection,
     series: &str,
@@ -99,11 +120,48 @@ fn series_container(
     art: Option<i64>,
 ) -> Result<Entry> {
     let title = series_title(series, year);
-    let mut entry = with_art(container(&ObjectId::TvSeries(series.to_string()), parent, title), art);
-    if let Entry::Container { imdb_id, .. } = &mut entry {
-        *imdb_id = tv::series_info(conn, series)?.and_then(|meta| meta.imdb_id);
-    }
-    Ok(entry)
+    let entry = with_art(container(&ObjectId::TvSeries(series.to_string()), parent, title), art);
+    let meta = tv::series_info(conn, series)?.unwrap_or_default();
+    Ok(with_about(entry, About {
+        imdb_id: meta.imdb_id,
+        plot: meta.plot,
+        rating: meta.rating,
+        date: meta.premiered.or(year.map(|y| y.to_string())),
+        series: Some(series.to_string()),
+        ..About::default()
+    }))
+}
+
+/// A season container, with what its season.nfo says of it.
+fn season_container(
+    conn: &Connection,
+    series: &str,
+    season: i64,
+    year: Option<i64>,
+    art: Option<i64>,
+) -> Result<Entry> {
+    let id = ObjectId::TvSeason { series: series.to_string(), season };
+    let parent = ObjectId::TvSeries(series.to_string());
+    let entry = with_art(container(&id, &parent, season_title(season, year)), art);
+    Ok(with_about(entry, About {
+        plot: tv::season_info(conn, series, season)?,
+        date: year.map(|y| y.to_string()),
+        series: Some(series.to_string()),
+        season: Some(season),
+        ..About::default()
+    }))
+}
+
+/// An album container, under its artist.
+fn album_container(artist: String, album: String, year: Option<i64>, art: Option<i64>) -> Entry {
+    let id = ObjectId::MusicAlbum { artist: artist.clone(), album: album.clone() };
+    let entry = container_class(&id, &ObjectId::MusicArtist(artist.clone()), album, CLASS_ALBUM);
+    with_about(with_art(entry, art), About {
+        date: year.map(|y| y.to_string()),
+        // The name tracks without one are filed under is not an artist's.
+        artist: Some(artist).filter(|a| a != "Unknown Artist"),
+        ..About::default()
+    })
 }
 
 fn item(parent: &ObjectId, item: BrowseItem) -> Entry {
@@ -279,31 +337,11 @@ pub fn browse_children(
             .collect(),
         MusicArtist(artist) => music::albums_for_artist(conn, artist)?
             .into_iter()
-            .map(|(album, art)| {
-                with_art(
-                    container_class(
-                        &MusicAlbum { artist: artist.clone(), album: album.clone() },
-                        oid,
-                        album,
-                        CLASS_ALBUM,
-                    ),
-                    art,
-                )
-            })
+            .map(|(artist, album, art, year)| album_container(artist, album, year, art))
             .collect(),
         MusicAlbums => music::albums(conn)?
             .into_iter()
-            .map(|(artist, album, art)| {
-                with_art(
-                    container_class(
-                        &MusicAlbum { artist: artist.clone(), album: album.clone() },
-                        &MusicArtist(artist),
-                        album,
-                        CLASS_ALBUM,
-                    ),
-                    art,
-                )
-            })
+            .map(|(artist, album, art, year)| album_container(artist, album, year, art))
             .collect(),
         MusicAlbum { artist, album } => items(oid, music::tracks_for_album(conn, artist, album)?),
         MusicByGenre => music::genres(conn)?
@@ -346,17 +384,8 @@ pub fn browse_children(
         }
         TvSeries(series) => tv::seasons(conn, series)?
             .into_iter()
-            .map(|(season, art, year)| {
-                with_art(
-                    container(
-                        &TvSeason { series: series.clone(), season },
-                        oid,
-                        season_title(season, year),
-                    ),
-                    art,
-                )
-            })
-            .collect(),
+            .map(|(season, art, year)| season_container(conn, series, season, year, art))
+            .collect::<Result<_>>()?,
         TvSeason { series, season } => {
             let eps = tv::episodes(conn, series, *season)?
                 .into_iter()
@@ -467,8 +496,10 @@ pub fn browse_metadata(conn: &Connection, oid: &ObjectId) -> Result<Entry> {
             music::artist_art(conn, a)?,
         ),
         MusicAlbums => container(oid, &Music, "Albums"),
-        MusicAlbum { artist, album } => with_art(
-            container_class(oid, &MusicArtist(artist.clone()), album.clone(), CLASS_ALBUM),
+        MusicAlbum { artist, album } => album_container(
+            artist.clone(),
+            album.clone(),
+            music::album_year(conn, artist, album)?,
             music::album_art(conn, artist, album)?,
         ),
         MusicByGenre => container(oid, &Music, "Genres"),
@@ -480,14 +511,13 @@ pub fn browse_metadata(conn: &Connection, oid: &ObjectId) -> Result<Entry> {
         TvSeries(s) => {
             series_container(conn, s, &Tv, tv::series_year(conn, s)?, tv::series_art(conn, s)?)?
         }
-        TvSeason { series, season } => with_art(
-            container(
-                oid,
-                &TvSeries(series.clone()),
-                season_title(*season, tv::season_year(conn, series, *season)?),
-            ),
+        TvSeason { series, season } => season_container(
+            conn,
+            series,
+            *season,
+            tv::season_year(conn, series, *season)?,
             tv::season_art(conn, series, *season)?,
-        ),
+        )?,
         TvFolders => container(oid, &Tv, "Folders"),
         Dir { root_id, rel_dir } => {
             let root = files::get_root(conn, *root_id)?
@@ -529,4 +559,124 @@ pub fn browse_metadata(conn: &Connection, oid: &ObjectId) -> Result<Entry> {
 
 fn genre_name(conn: &Connection, id: i64) -> Result<String> {
     Ok(conn.query_row("SELECT name FROM genres WHERE id = ?1", [id], |r| r.get(0))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use media_db::queries::music::TrackMeta;
+    use media_db::TechInfo;
+
+    /// A film in two copies, only the lesser with a sidecar; an episode of
+    /// a described series; a track on a dated album.
+    fn library(dir: &std::path::Path) -> Connection {
+        let _ = std::fs::remove_dir_all(dir);
+        let mut conn = media_db::open_rw(&dir.join("media.db")).unwrap();
+        let kinds = [("/f", MediaKind::Movies), ("/t", MediaKind::Tv), ("/m", MediaKind::Music)];
+        let roots = files::sync_roots(&conn, &kinds.map(|(p, k)| (p.to_string(), k))).unwrap();
+        let add = |conn: &Connection, kind: MediaKind, name: &str, size: i64| {
+            let root = roots.iter().find(|r| r.kind == kind).unwrap().id;
+            files::upsert_pending(conn, root, name, size, 1, kind, "video/mp4").unwrap()
+        };
+        let tech = TechInfo::default();
+        let hd = add(&conn, MediaKind::Movies, "Heat.1080p.mp4", 1);
+        let uhd = add(&conn, MediaKind::Movies, "Heat.2160p.mp4", 2);
+        movies::finalize_movie(
+            &mut conn, hd, &tech, "Heat", "Heat", Some(1995), Some(8.3), Some("A thief & a cop."),
+            Some("tt0113277"), None, &["Crime".into()], &["Michael Mann".into()],
+        )
+        .unwrap();
+        movies::finalize_movie(&mut conn, uhd, &tech, "Heat", "Heat", Some(1995), None, None, None, None, &[], &[]).unwrap();
+        let ep = add(&conn, MediaKind::Tv, "e.mp4", 1);
+        tv::finalize_episode(
+            &mut conn, ep, &tech, "Show", 2, 3, "Pilot", Some("It begins."), Some(7.9), Some("tt0000002"), Some("2001-03-04"),
+        )
+        .unwrap();
+        tv::upsert_series(&conn, "Show", Some("All of it."), Some(9.0), Some("tt0000001"), Some("2000-10-15")).unwrap();
+        tv::upsert_season(&conn, "Show", 2, Some("The second year.")).unwrap();
+        let track = add(&conn, MediaKind::Music, "s.flac", 1);
+        let meta = TrackMeta {
+            title: "Song".into(),
+            artist: Some("Singer".into()),
+            album_artist: Some("Band".into()),
+            album: Some("Album".into()),
+            year: Some(1977),
+            genres: vec!["Rock".into()],
+            ..TrackMeta::default()
+        };
+        music::finalize_track(&mut conn, track, &tech, &meta).unwrap();
+        conn
+    }
+
+    #[test]
+    fn what_is_known_is_told_wherever_a_thing_is_listed() {
+        let dir = std::env::temp_dir().join(format!("tree-about-test-{}", std::process::id()));
+        let conn = library(&dir);
+        let listed = |id: &ObjectId| crate::didl::render(&browse_children(&conn, id, 25).unwrap(), "http://h");
+        let alone = |id: &ObjectId| crate::didl::render(&[browse_metadata(&conn, id).unwrap()], "http://h");
+        let folder = |kind| ObjectId::Dir { root_id: files::roots_of_kind(&conn, kind).unwrap()[0].id, rel_dir: String::new() };
+        let item = |id: &ObjectId| match browse_children(&conn, id, 25).unwrap().remove(0) {
+            Entry::Item { item, .. } => ObjectId::Item(item.file_id),
+            Entry::Container { .. } => panic!("not an item"),
+        };
+        let has = |xml: &str, wanted: &[&str]| {
+            for w in wanted {
+                assert!(xml.contains(w), "{w} in {xml}");
+            }
+        };
+
+        // The better copy leads and has no sidecar; the other speaks for both.
+        let film = [
+            "<dc:date>1995-01-01</dc:date>",
+            "<dc:description>IMDb 8.3/10 · A thief &amp; a cop.</dc:description>",
+            "<upnp:longDescription>A thief &amp; a cop.</upnp:longDescription>",
+            "<xbmc:rating>8.3</xbmc:rating>",
+            "<upnp:genre>Crime</upnp:genre>",
+            "<upnp:director>Michael Mann</upnp:director>",
+        ];
+        has(&listed(&ObjectId::MoviesAll), &film);
+        has(&listed(&folder(MediaKind::Movies)), &film);
+
+        let season = ObjectId::TvSeason { series: "Show".into(), season: 2 };
+        let episode = [
+            "<dc:date>2001-03-04</dc:date>",
+            "<dc:description>IMDb 7.9/10 · It begins.</dc:description>",
+            "<upnp:programTitle>Pilot</upnp:programTitle>",
+            "<upnp:seriesTitle>Show</upnp:seriesTitle><upnp:episodeSeason>2</upnp:episodeSeason>",
+        ];
+        for xml in [listed(&season), listed(&ObjectId::TvRecent), listed(&folder(MediaKind::Tv)), alone(&item(&season))] {
+            has(&xml, &episode);
+        }
+
+        let series = ObjectId::TvSeries("Show".into());
+        for xml in [listed(&ObjectId::Tv), alone(&series)] {
+            has(&xml, &[
+                "<dc:date>2000-10-15</dc:date>",
+                "<dc:description>IMDb 9.0/10 · All of it.</dc:description>",
+                "<upnp:longDescription>All of it.</upnp:longDescription>",
+                "<upnp:seriesTitle>Show</upnp:seriesTitle>",
+            ]);
+        }
+        for xml in [listed(&series), alone(&season)] {
+            has(&xml, &[
+                "<dc:date>2001-01-01</dc:date>",
+                "<dc:description>The second year.</dc:description>",
+                "<upnp:seriesTitle>Show</upnp:seriesTitle><upnp:episodeSeason>2</upnp:episodeSeason>",
+            ]);
+        }
+
+        let album = ObjectId::MusicAlbum { artist: "Band".into(), album: "Album".into() };
+        for xml in [listed(&ObjectId::MusicAlbums), listed(&ObjectId::MusicArtist("Band".into())), alone(&album)] {
+            has(&xml, &["<dc:date>1977-01-01</dc:date><upnp:artist>Band</upnp:artist><dc:creator>Band</dc:creator>"]);
+        }
+        for xml in [listed(&album), alone(&item(&album))] {
+            has(&xml, &[
+                "<upnp:artist>Singer</upnp:artist>",
+                "<upnp:artist role=\"AlbumArtist\">Band</upnp:artist>",
+                "<upnp:genre>Rock</upnp:genre>",
+            ]);
+            assert!(!xml.contains("escription"), "{xml}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

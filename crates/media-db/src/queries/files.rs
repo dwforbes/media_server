@@ -597,6 +597,14 @@ const ITEM_SELECT: &str = concat!("
            t.series, t.season, t.episode, t.title,
            mu.title, mu.artist, mu.album, mu.track_no, mu.year,
            m.rating, t.rating, f.updated_at, COALESCE(m.imdb_id, t.imdb_id),
+           COALESCE(m.plot, t.plot), t.aired, mu.album_artist,
+           COALESCE(
+             (SELECT group_concat(g.name, ', ') FROM movie_genres mg
+               JOIN genres g ON g.id = mg.genre_id WHERE mg.file_id = f.id),
+             (SELECT group_concat(g.name, ', ') FROM track_genres tg
+               JOIN genres g ON g.id = tg.genre_id WHERE tg.file_id = f.id)),
+           (SELECT group_concat(d.name, ', ') FROM movie_directors md
+             JOIN directors d ON d.id = md.director_id WHERE md.file_id = f.id),
            ", stream_columns!(), "
     FROM files f
     LEFT JOIN movies m        ON m.file_id  = f.id
@@ -619,7 +627,7 @@ fn item_from_row(row: &Row) -> rusqlite::Result<BrowseItem> {
         .unwrap_or_else(|| rel_path.clone());
     let title = movie_title
         .or(track_title)
-        .or(ep_title)
+        .or(ep_title.clone())
         .unwrap_or(stem);
     let mut item = BrowseItem::new(row.get(0)?, kind, title, row.get(2)?, row.get(3)?);
     item.duration_ms = row.get(4)?;
@@ -636,7 +644,13 @@ fn item_from_row(row: &Row) -> rusqlite::Result<BrowseItem> {
     item.rating = row.get::<_, Option<f64>>(20)?.or(row.get(21)?);
     item.art_version = row.get(22)?;
     item.imdb_id = row.get(23)?;
-    item.streams = streams_from_row(row, 24)?;
+    item.plot = row.get(24)?;
+    item.aired = row.get(25)?;
+    item.album_artist = row.get(26)?;
+    item.genre = row.get(27)?;
+    item.director = row.get(28)?;
+    item.episode_title = ep_title;
+    item.streams = streams_from_row(row, 29)?;
     Ok(item)
 }
 

@@ -142,7 +142,10 @@ in its `/media/<id>` address. Streams support seeking by byte range.
 | Where | What | Example |
 |---|---|---|
 | `dc:title` | dressed up for simple players: `Heat (1995)`, `03 - Rhaenyra Triumphant` | |
-| `dc:date` | the year; ignore the month and day | `1995-01-01` |
+| `dc:date` | an episode's air date; for a film the year only, so ignore the month and day | `2024-06-30`, `1995-01-01` |
+| `dc:description` | to show as it is: the IMDb rating, then the plot | `IMDb 8.3/10 · Obsessive master thief…` |
+| `upnp:longDescription`, `xbmc:rating` | the plot alone, the rating alone | `8.3` |
+| `upnp:programTitle` | episode title, undecorated | `Rhaenyra Triumphant` |
 | `upnp:seriesTitle` | series name, undecorated | `House of the Dragon` |
 | `upnp:episodeSeason` | season number; `0` is Specials | `3` |
 | `upnp:episodeNumber` | episode number | `3` |

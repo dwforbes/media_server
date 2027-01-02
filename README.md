@@ -192,13 +192,19 @@ sent twice — multicast is lossy, wifi especially) and sends `ssdp:byebye` on s
 
 ### What a UPnP client is told about an item
 
-Beyond the usual title, class, date, genre, director, artwork, size, duration and
-resolution, the DIDL-Lite carries what another system needs to catalogue an item or
-judge whether it can play it, without opening the file:
+Beyond the usual title, class, genre, director, artwork, size, duration and
+resolution, the DIDL-Lite carries what the sidecars and tags say of an item, for a client
+to show, and what another system needs to catalogue it or judge whether it can play it,
+without opening the file:
 
 | Where | What | Example |
 |---|---|---|
-| `<upnp:seriesTitle>`, `<upnp:episodeSeason>`, `<upnp:episodeNumber>` | where an episode belongs; season 0 is Specials | `The Sopranos`, `2`, `1` |
+| `<dc:description>` | films, episodes, series and seasons: the IMDb rating, then the plot | `IMDb 8.3/10 · Obsessive master thief…` |
+| `<upnp:longDescription>`, `<xbmc:rating>` | the plot alone and the rating alone, where Kodi reads them | `8.3` |
+| `<dc:date>` | an episode's air date or a series' premiere; for the rest the year, as its first day | `2001-03-04`, `1995-01-01` |
+| `<upnp:programTitle>` | an episode's title without the number `<dc:title>` puts before it | `Pilot` |
+| `<upnp:seriesTitle>`, `<upnp:episodeSeason>`, `<upnp:episodeNumber>` | where an episode belongs; season 0 is Specials. A season container has the first two, a series container the first | `The Sopranos`, `2`, `1` |
+| `<upnp:artist>`, `<upnp:artist role="AlbumArtist">` | a track's artist, and its album's when tagged; album containers have the one they are filed under | `Nina Simone` |
 | `<dc:language>` | audio languages of the best rendition, one element each (BCP 47) | `en` |
 | `<xbmc:uniqueidentifier>` | IMDb id: a movie's, an episode's own, or on a series container the series' | `tt0113277` |
 | `res@sampleFrequency`, `@nrAudioChannels`, `@bitsPerSample` | first audio track; bits for lossless only | `48000`, `6`, `24` |
@@ -206,6 +212,12 @@ judge whether it can play it, without opening the file:
 | `res@rms:videoBitDepth` | bits per component | `10` |
 | `res@rms:dynamicRange` | `sdr`, `hdr10`, `hlg`, `dolby-vision`, or `dolby-vision,` plus the format its base layer falls back to | `dolby-vision,hdr10` |
 | `res@rms:audioLanguages` | this file's audio languages, comma-separated in track order | `en,fr` |
+
+The rating leads the description because that is the field clients generally show, and no
+standard property holds a score: `upnp:rating` is the age certificate, which the catalog
+doesn't have. Plots and ratings come from the `.nfo` sidecars, so a film without one has
+no description ([media-enrich](#enriching-genres-with-media-enrich) writes them). Some
+players, VLC among them, never show a description whatever the server sends.
 
 Namespaces: `xbmc` is `urn:schemas-xbmc-org:metadata-1-0/` (Kodi's, which reads the id
 back), `rms` is `urn:schemas-rust-mediaserver:metadata-1-0/`. The stream attributes sit

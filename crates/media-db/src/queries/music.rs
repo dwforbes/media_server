@@ -64,7 +64,7 @@ const TRACK_SELECT: &str = concat!("
            mu.title, mu.artist, mu.album, mu.track_no, mu.year,
            (SELECT group_concat(g.name, ', ') FROM track_genres tg
              JOIN genres g ON g.id = tg.genre_id WHERE tg.file_id = f.id),
-           f.art IS NOT NULL, ", stream_columns!(), "
+           f.art IS NOT NULL, mu.album_artist, ", stream_columns!(), "
     FROM music_tracks mu JOIN files f ON f.id = mu.file_id
     WHERE f.status = 'ready'");
 
@@ -83,7 +83,8 @@ fn track_from_row(row: &Row) -> rusqlite::Result<BrowseItem> {
     item.year = row.get(8)?;
     item.genre = row.get(9)?;
     item.has_art = row.get(10)?;
-    item.streams = streams_from_row(row, 11)?;
+    item.album_artist = row.get(11)?;
+    item.streams = streams_from_row(row, 12)?;
     Ok(item)
 }
 
@@ -154,19 +155,33 @@ pub fn artist_art(conn: &Connection, artist: &str) -> Result<Option<i64>> {
     Ok(conn.query_row(&sql, [artist], |r| r.get(0)).optional()?)
 }
 
-/// Albums of one artist: (album name, art file id).
-pub fn albums_for_artist(
-    conn: &Connection,
-    artist: &str,
-) -> Result<Vec<(String, Option<i64>)>> {
+/// An album in a listing: (display artist, album name, art file id, year).
+pub type AlbumEntry = (String, String, Option<i64>, Option<i64>);
+
+fn album_from_row(row: &Row) -> rusqlite::Result<AlbumEntry> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+}
+
+/// An album's year: its tracks' earliest.
+pub fn album_year(conn: &Connection, artist: &str, album: &str) -> Result<Option<i64>> {
     let sql = format!(
-        "SELECT COALESCE(mu.album, 'Unknown Album') AS al, {ALBUM_ART}
+        "SELECT MIN(mu.year) FROM music_tracks mu JOIN files f ON f.id = mu.file_id
+         WHERE f.status = 'ready'
+           AND {DISPLAY_ARTIST} = ?1 AND COALESCE(mu.album, 'Unknown Album') = ?2"
+    );
+    Ok(conn.query_row(&sql, [artist, album], |r| r.get(0))?)
+}
+
+/// Albums of one artist.
+pub fn albums_for_artist(conn: &Connection, artist: &str) -> Result<Vec<AlbumEntry>> {
+    let sql = format!(
+        "SELECT {DISPLAY_ARTIST}, COALESCE(mu.album, 'Unknown Album') AS al, {ALBUM_ART}, MIN(mu.year)
          FROM music_tracks mu JOIN files f ON f.id = mu.file_id
          WHERE f.status = 'ready' AND {DISPLAY_ARTIST} = ?1
          GROUP BY al ORDER BY al COLLATE NOCASE"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([artist], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let rows = stmt.query_map([artist], album_from_row)?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
@@ -180,16 +195,16 @@ pub fn tracks_for_album(conn: &Connection, artist: &str, album: &str) -> Result<
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// All albums: (display artist, album name, art file id).
-pub fn albums(conn: &Connection) -> Result<Vec<(String, String, Option<i64>)>> {
+/// All albums.
+pub fn albums(conn: &Connection) -> Result<Vec<AlbumEntry>> {
     let sql = format!(
-        "SELECT {DISPLAY_ARTIST} AS a, COALESCE(mu.album, 'Unknown Album') AS al, {ALBUM_ART}
+        "SELECT {DISPLAY_ARTIST} AS a, COALESCE(mu.album, 'Unknown Album') AS al, {ALBUM_ART}, MIN(mu.year)
          FROM music_tracks mu JOIN files f ON f.id = mu.file_id
          WHERE f.status = 'ready'
          GROUP BY a, al ORDER BY al COLLATE NOCASE, a COLLATE NOCASE"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let rows = stmt.query_map([], album_from_row)?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 

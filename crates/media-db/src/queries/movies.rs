@@ -70,7 +70,7 @@ const MOVIE_SELECT: &str = concat!("
              JOIN genres g ON g.id = mg.genre_id WHERE mg.file_id = f.id),
            (SELECT group_concat(d.name, ', ') FROM movie_directors md
              JOIN directors d ON d.id = md.director_id WHERE md.file_id = f.id),
-           f.art IS NOT NULL, m.rating, f.updated_at, m.imdb_id,
+           f.art IS NOT NULL, m.rating, f.updated_at, m.imdb_id, m.plot,
            ", stream_columns!(), "
     FROM movies m JOIN files f ON f.id = m.file_id
     WHERE f.status = 'ready'");
@@ -93,7 +93,8 @@ fn movie_from_row(row: &Row) -> rusqlite::Result<BrowseItem> {
     item.rating = row.get(11)?;
     item.art_version = row.get(12)?;
     item.imdb_id = row.get(13)?;
-    item.streams = streams_from_row(row, 14)?;
+    item.plot = row.get(14)?;
+    item.streams = streams_from_row(row, 15)?;
     Ok(item)
 }
 

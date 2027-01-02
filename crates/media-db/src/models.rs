@@ -190,14 +190,22 @@ pub struct BrowseItem {
     pub rating: Option<f64>,
     /// movies / tv (the episode's own id), as the sidecar gave it.
     pub imdb_id: Option<String>,
+    /// movies / tv
+    pub plot: Option<String>,
     // music
     pub artist: Option<String>,
+    /// The tag-level album artist, when set.
+    pub album_artist: Option<String>,
     pub album: Option<String>,
     pub track_no: Option<i64>,
     // tv
     pub series: Option<String>,
     pub season: Option<i64>,
     pub episode: Option<i64>,
+    /// The episode's own title: lists dress `title` up with its number.
+    pub episode_title: Option<String>,
+    /// Air date (ISO, or the year alone).
+    pub aired: Option<String>,
 }
 
 impl BrowseItem {
@@ -221,12 +229,16 @@ impl BrowseItem {
             director: None,
             rating: None,
             imdb_id: None,
+            plot: None,
             artist: None,
+            album_artist: None,
             album: None,
             track_no: None,
             series: None,
             season: None,
             episode: None,
+            episode_title: None,
+            aired: None,
         }
     }
 }

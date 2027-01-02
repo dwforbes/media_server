@@ -58,9 +58,13 @@ pub fn merge_renditions<K: Eq + Hash>(
             kept.has_art = true;
             kept.art_file_id = Some(item.art_file_id.unwrap_or(item.file_id));
         }
-        if kept.imdb_id.is_none() {
-            kept.imdb_id = item.imdb_id.clone();
-        }
+        // Only one of the copies may have a sidecar.
+        kept.imdb_id = kept.imdb_id.take().or(item.imdb_id);
+        kept.plot = kept.plot.take().or(item.plot);
+        kept.rating = kept.rating.or(item.rating);
+        kept.genre = kept.genre.take().or(item.genre);
+        kept.director = kept.director.take().or(item.director);
+        kept.aired = kept.aired.take().or(item.aired);
         if incoming.quality() > kept.primary_rendition().quality() {
             let old_primary = kept.primary_rendition();
             kept.set_primary(incoming);

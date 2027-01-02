@@ -37,7 +37,7 @@ pub fn finalize_episode(
 const EPISODE_SELECT: &str = concat!("
     SELECT f.id, f.mime, f.size, f.duration_ms, f.width, f.height,
            t.series, t.season, t.episode, t.title, f.art IS NOT NULL, t.rating,
-           t.imdb_id, ", stream_columns!(), "
+           t.imdb_id, t.plot, t.aired, ", stream_columns!(), "
     FROM tv_episodes t JOIN files f ON f.id = t.file_id
     WHERE f.status = 'ready'");
 
@@ -58,7 +58,10 @@ fn episode_from_row(row: &Row) -> rusqlite::Result<BrowseItem> {
     item.has_art = row.get(10)?;
     item.rating = row.get(11)?;
     item.imdb_id = row.get(12)?;
-    item.streams = streams_from_row(row, 13)?;
+    item.plot = row.get(13)?;
+    item.aired = row.get(14)?;
+    item.episode_title = Some(item.title.clone());
+    item.streams = streams_from_row(row, 15)?;
     Ok(item)
 }
 
@@ -186,6 +189,7 @@ pub fn series_art(conn: &Connection, series: &str) -> Result<Option<i64>> {
 }
 
 /// Series-level metadata ingested from a tvshow.nfo sidecar.
+#[derive(Default)]
 pub struct SeriesMeta {
     pub plot: Option<String>,
     pub rating: Option<f64>,
