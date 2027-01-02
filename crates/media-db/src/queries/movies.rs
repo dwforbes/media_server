@@ -1,8 +1,8 @@
 use anyhow::Result;
 use rusqlite::{params, Connection, Row};
 
-use crate::models::{BrowseItem, MediaKind, TechInfo};
-use crate::queries::{ensure_genre, files, merge_renditions, stream_columns, streams_from_row};
+use crate::models::{Billing, BrowseItem, MediaKind, TechInfo};
+use crate::queries::{billing_from_row, ensure_genre, files, merge_renditions, stream_columns, streams_from_row};
 
 /// Same title + year = the same movie in multiple qualities.
 fn merge_movies(items: Vec<BrowseItem>) -> Vec<BrowseItem> {
@@ -24,17 +24,24 @@ pub fn finalize_movie(
     collection: Option<&str>,
     genres: &[String],
     directors: &[String],
+    billing: &Billing,
 ) -> Result<()> {
     let tx = conn.transaction()?;
     files::update_tech(&tx, file_id, tech)?;
     tx.execute(
-        "INSERT INTO movies(file_id, title, sort_title, year, rating, plot, imdb_id, collection)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "INSERT INTO movies(file_id, title, sort_title, year, rating, plot, imdb_id, collection,
+                            tagline, certificate, studios, actors)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(file_id) DO UPDATE SET
              title = excluded.title, sort_title = excluded.sort_title,
              year = excluded.year, rating = excluded.rating, plot = excluded.plot,
-             imdb_id = excluded.imdb_id, collection = excluded.collection",
-        params![file_id, title, sort_title, year, rating, plot, imdb_id, collection],
+             imdb_id = excluded.imdb_id, collection = excluded.collection,
+             tagline = excluded.tagline, certificate = excluded.certificate,
+             studios = excluded.studios, actors = excluded.actors",
+        params![
+            file_id, title, sort_title, year, rating, plot, imdb_id, collection,
+            billing.tagline, billing.certificate, billing.studios_column(), billing.actors_column()
+        ],
     )?;
     tx.execute("DELETE FROM movie_genres WHERE file_id = ?1", [file_id])?;
     for genre in genres {
@@ -71,6 +78,7 @@ const MOVIE_SELECT: &str = concat!("
            (SELECT group_concat(d.name, ', ') FROM movie_directors md
              JOIN directors d ON d.id = md.director_id WHERE md.file_id = f.id),
            f.art IS NOT NULL, m.rating, f.updated_at, m.imdb_id, m.plot,
+           m.tagline, m.certificate, m.studios, m.actors,
            ", stream_columns!(), "
     FROM movies m JOIN files f ON f.id = m.file_id
     WHERE f.status = 'ready'");
@@ -94,7 +102,8 @@ fn movie_from_row(row: &Row) -> rusqlite::Result<BrowseItem> {
     item.art_version = row.get(12)?;
     item.imdb_id = row.get(13)?;
     item.plot = row.get(14)?;
-    item.streams = streams_from_row(row, 15)?;
+    item.billing = billing_from_row(row, 15)?;
+    item.streams = streams_from_row(row, 19)?;
     Ok(item)
 }
 

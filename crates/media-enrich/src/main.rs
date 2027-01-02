@@ -15,6 +15,7 @@ use captions_state::{CaptionsState, Stamp};
 use loudness_state::LoudnessState;
 use clap::Parser;
 use media_db::mime::VIDEO_EXTENSIONS;
+use media_db::Billing;
 use media_db::nameparse;
 use serde::Deserialize;
 use walkdir::WalkDir;
@@ -226,6 +227,10 @@ struct EnrichSection {
     /// services can't be given environment variables (Windows).
     #[serde(default)]
     api_key_file: Option<PathBuf>,
+    /// Whose age certificates the sidecars get, as a two-letter country
+    /// code. "US" when unset, which it also is without an [enrich] section.
+    #[serde(default)]
+    certificate_country: Option<String>,
     #[serde(flatten)]
     _rest: std::collections::HashMap<String, toml::Value>,
 }
@@ -270,6 +275,8 @@ struct NfoProbe {
     /// <aired> (episodes) / <premiered> (tvshow.nfo): air dates.
     has_aired: bool,
     has_premiered: bool,
+    /// <mpaa>: written with the tagline, studios and cast.
+    has_billing: bool,
     /// `<uniqueid type="tmdb">` — the identity, when the sidecar names one.
     tmdb_id: Option<i64>,
     /// `<uniqueid type="imdb">`, when non-empty: lets a sidecar written
@@ -311,6 +318,7 @@ fn nfo_state(nfo_path: &Path) -> NfoProbe {
         has_title: text.contains("<title>") || text.contains("<title "),
         has_aired: text.contains("<aired>") || text.contains("<aired/>"),
         has_premiered: text.contains("<premiered>") || text.contains("<premiered/>"),
+        has_billing: text.contains("<mpaa>"),
         tmdb_id: tmdb_uniqueid(&text),
         imdb_id: uniqueid(&text, "imdb").map(str::to_string),
     }
@@ -1384,12 +1392,13 @@ fn main() -> Result<()> {
             let write_nfo = match state {
                 NfoState::Missing => true,
                 // A generated .nfo missing a later-added field (rating,
-                // imdb uniqueid, set) upgrades in place.
+                // imdb uniqueid, set, billing) upgrades in place.
                 NfoState::Generated => {
                     args.refresh
                         || (!probe.has_rating && !args.no_ratings)
                         || !probe.has_imdb
                         || !probe.has_set
+                        || !probe.has_billing
                 }
                 // A pin is a request to fill in the sidecar; any other
                 // hand-written .nfo is the user's and stays.
@@ -1429,6 +1438,9 @@ fn main() -> Result<()> {
         poster_dest: Option<PathBuf>,   // series-folder poster to write
         loose_posters: Vec<PathBuf>,    // per-file posters for folderless episodes
         show_nfo_dest: Option<PathBuf>, // series-folder tvshow.nfo to write
+        /// Identity as the existing tvshow.nfo has it.
+        tmdb_id: Option<i64>,
+        imdb_id: Option<String>,
         season_nfo_dests: Vec<(i64, PathBuf)>, // season-folder season.nfo to write
     }
     #[derive(Default)]
@@ -1541,7 +1553,11 @@ fn main() -> Result<()> {
             && match show_probe.state {
                 NfoState::Missing => true,
                 NfoState::Generated => {
-                    args.refresh || !show_probe.has_plot || !show_probe.has_imdb || !show_probe.has_premiered
+                    args.refresh
+                        || !show_probe.has_plot
+                        || !show_probe.has_imdb
+                        || !show_probe.has_premiered
+                        || !show_probe.has_billing
                 }
                 NfoState::HandWritten => args.refresh && args.force,
             };
@@ -1581,6 +1597,8 @@ fn main() -> Result<()> {
                 poster_dest,
                 loose_posters,
                 show_nfo_dest: write_show_nfo.then_some(show_nfo),
+                tmdb_id: show_probe.tmdb_id.filter(|_| is_series_folder),
+                imdb_id: show_probe.imdb_id.filter(|_| is_series_folder),
                 season_nfo_dests,
             });
         }
@@ -1670,11 +1688,15 @@ fn main() -> Result<()> {
              Get a free key at https://www.themoviedb.org/settings/api"
         );
     };
-    let mut tmdb = tmdb::Tmdb::new(key);
+    let country = config.enrich.certificate_country.as_deref().unwrap_or("US");
+    let mut tmdb = tmdb::Tmdb::new(key, country);
 
     let mut nfos_written = 0usize;
     let mut posters_written = 0usize;
     let mut not_found: Vec<String> = Vec::new();
+    // What ended the lookups early. Everything found before it is written
+    // first, so the next run has only the rest to do.
+    let mut failed: Option<anyhow::Error> = None;
     // Movie .nfo writes are deferred until IMDb ratings are resolved (one
     // streaming pass over the dataset for all ids at once).
     let mut pending_nfos: Vec<(PathBuf, tmdb::MovieInfo, Option<String>)> = Vec::new();
@@ -1744,7 +1766,10 @@ fn main() -> Result<()> {
             }
             // A hard API failure (bad key, network down) aborts; per-title
             // misses do not.
-            Err(err) => return Err(err.context(format!("looking up {stem:?}"))),
+            Err(err) => {
+                failed = Some(err.context(format!("looking up {stem:?}")));
+                break;
+            }
         }
         std::thread::sleep(Duration::from_millis(args.delay_ms));
     }
@@ -1776,6 +1801,9 @@ fn main() -> Result<()> {
     if !pending_nfos.is_empty() {
         println!("IMDb ratings attached: {rated}/{}", pending_nfos.len());
     }
+    if let Some(err) = failed {
+        return Err(err);
+    }
 
     // Episode .nfo writes are deferred like the movies': imdb ids are
     // collected first, then one pass over the (cached) ratings dataset
@@ -1794,29 +1822,35 @@ fn main() -> Result<()> {
     // IMDb id joins the same ratings-dataset pass.
     struct PendingShow {
         nfo_path: PathBuf,
-        name: String,
-        plot: Option<String>,
-        imdb_id: Option<String>,
-        premiered: Option<String>,
+        info: tmdb::SeriesInfo,
     }
     let mut pending_episodes: Vec<PendingEpisode> = Vec::new();
     let mut pending_shows: Vec<PendingShow> = Vec::new();
-    for plan in &series_plans {
-        let info = match tmdb.find_series(&plan.name) {
+    'series: for plan in &series_plans {
+        let info = match tmdb.series(&plan.name, plan.tmdb_id, plan.imdb_id.as_deref()) {
             Ok(Some(info)) => info,
             Ok(None) => {
                 println!("series \"{}\" -> no TMDB match", plan.name);
                 not_found.push(format!("series: {}", plan.name));
                 continue;
             }
-            Err(err) => return Err(err.context(format!("looking up series {:?}", plan.name))),
+            Err(err) => {
+                failed = Some(err.context(format!("looking up series {:?}", plan.name)));
+                break;
+            }
         };
         std::thread::sleep(Duration::from_millis(args.delay_ms));
 
         let mut season_data: std::collections::HashMap<i64, tmdb::SeasonInfo> = Default::default();
         for ep in &plan.episodes {
             if !season_data.contains_key(&ep.season) {
-                let data = tmdb.season_details(info.tmdb_id, ep.season)?;
+                let data = match tmdb.season_details(info.tmdb_id, ep.season) {
+                    Ok(data) => data,
+                    Err(err) => {
+                        failed = Some(err.context(format!("looking up {} season {}", info.name, ep.season)));
+                        break 'series;
+                    }
+                };
                 std::thread::sleep(Duration::from_millis(args.delay_ms));
                 season_data.insert(ep.season, data);
             }
@@ -1829,9 +1863,13 @@ fn main() -> Result<()> {
                     overview: String::new(),
                     aired: None,
                 });
-            let imdb_id = tmdb
-                .episode_imdb_id(info.tmdb_id, ep.season, ep.episode)
-                .unwrap_or_default();
+            let imdb_id = match tmdb.episode_imdb_id(info.tmdb_id, ep.season, ep.episode) {
+                Ok(id) => id,
+                Err(err) => {
+                    failed = Some(err.context(format!("looking up {}", ep.path.display())));
+                    break 'series;
+                }
+            };
             std::thread::sleep(Duration::from_millis(args.delay_ms / 3));
             pending_episodes.push(PendingEpisode {
                 nfo_path: ep.path.with_extension("nfo"),
@@ -1849,7 +1887,13 @@ fn main() -> Result<()> {
         // titles come from; seasons with no episode work still get one.
         for (season, dest) in &plan.season_nfo_dests {
             if !season_data.contains_key(season) {
-                let data = tmdb.season_details(info.tmdb_id, *season)?;
+                let data = match tmdb.season_details(info.tmdb_id, *season) {
+                    Ok(data) => data,
+                    Err(err) => {
+                        failed = Some(err.context(format!("looking up {} season {season}", info.name)));
+                        break 'series;
+                    }
+                };
                 std::thread::sleep(Duration::from_millis(args.delay_ms));
                 season_data.insert(*season, data);
             }
@@ -1860,13 +1904,7 @@ fn main() -> Result<()> {
             }
         }
         if let Some(dest) = &plan.show_nfo_dest {
-            pending_shows.push(PendingShow {
-                nfo_path: dest.clone(),
-                name: info.name.clone(),
-                plot: info.plot.clone(),
-                imdb_id: info.imdb_id.clone(),
-                premiered: info.first_air_date.clone(),
-            });
+            pending_shows.push(PendingShow { nfo_path: dest.clone(), info: info.clone() });
         }
 
         let mut poster_note = String::new();
@@ -1903,7 +1941,7 @@ fn main() -> Result<()> {
         let needed: std::collections::HashSet<String> = pending_episodes
             .iter()
             .filter_map(|e| e.imdb_id.clone())
-            .chain(pending_shows.iter().filter_map(|s| s.imdb_id.clone()))
+            .chain(pending_shows.iter().filter_map(|s| s.info.imdb_id.clone()))
             .chain(unrated.iter().map(|(_, id)| id.clone()))
             .collect();
         let ep_ratings = if needed.is_empty() || args.no_ratings {
@@ -1938,14 +1976,8 @@ fn main() -> Result<()> {
             );
         }
         for show in &pending_shows {
-            let rating = show.imdb_id.as_ref().and_then(|id| ep_ratings.get(id)).copied();
-            match write_sidecar(
-                &show.nfo_path,
-                render_show_nfo(
-                    &show.name, show.plot.as_deref(), rating, show.imdb_id.as_deref(),
-                    show.premiered.as_deref(),
-                ),
-            ) {
+            let rating = show.info.imdb_id.as_ref().and_then(|id| ep_ratings.get(id)).copied();
+            match write_sidecar(&show.nfo_path, render_show_nfo(&show.info, rating)) {
                 Ok(()) => nfos_written += 1,
                 Err(err) => eprintln!("{}: nfo not written: {err:#}", show.nfo_path.display()),
             }
@@ -1982,7 +2014,7 @@ fn main() -> Result<()> {
             println!("  {path}");
         }
     }
-    Ok(())
+    failed.map_or(Ok(()), Err)
 }
 
 /// A generated sidecar with `<rating>` added just before its imdb
@@ -2008,17 +2040,34 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// The billing in Kodi's elements. <mpaa> is always present (possibly
+/// empty), for the upgrade checks.
+fn billing_lines(billing: &Billing) -> String {
+    let mut out = String::new();
+    if let Some(tagline) = &billing.tagline {
+        out.push_str(&format!("  <tagline>{}</tagline>\n", xml_escape(tagline)));
+    }
+    out.push_str(&format!("  <mpaa>{}</mpaa>\n", xml_escape(billing.certificate.as_deref().unwrap_or(""))));
+    for studio in &billing.studios {
+        out.push_str(&format!("  <studio>{}</studio>\n", xml_escape(studio)));
+    }
+    for member in &billing.cast {
+        out.push_str(&format!(
+            "  <actor>\n    <name>{}</name>\n    <role>{}</role>\n  </actor>\n",
+            xml_escape(&member.name),
+            xml_escape(member.role.as_deref().unwrap_or(""))
+        ));
+    }
+    out
+}
+
 /// Series-level tvshow.nfo (Kodi convention: sits in the series folder).
-/// <plot>, <premiered> and the imdb uniqueid are always present (possibly
-/// empty) so the upgrade checks can tell "TMDB has nothing" apart from
-/// "predates the feature" — same convention as the episode sidecars.
-fn render_show_nfo(
-    name: &str,
-    plot: Option<&str>,
-    rating: Option<f64>,
-    imdb_id: Option<&str>,
-    premiered: Option<&str>,
-) -> String {
+/// <plot>, <premiered>, <mpaa> and the imdb uniqueid are always present
+/// (possibly empty) so the upgrade checks can tell "TMDB has nothing" apart
+/// from "predates the feature" — same convention as the episode sidecars.
+fn render_show_nfo(info: &tmdb::SeriesInfo, rating: Option<f64>) -> String {
+    let genre_lines: String =
+        info.genres.iter().map(|g| format!("  <genre>{}</genre>\n", xml_escape(g))).collect();
     let rating_line = rating
         .map(|r| format!("  <rating>{r:.1}</rating>\n"))
         .unwrap_or_default();
@@ -2027,12 +2076,15 @@ fn render_show_nfo(
          <!-- {MARKER} (TMDB) -->\n<tvshow>\n\
          \x20 <title>{}</title>\n\
          \x20 <plot>{}</plot>\n\
-         \x20 <premiered>{}</premiered>\n{rating_line}\
-         \x20 <uniqueid type=\"imdb\">{}</uniqueid>\n</tvshow>\n",
-        xml_escape(name),
-        xml_escape(plot.unwrap_or("")),
-        xml_escape(premiered.unwrap_or("")),
-        xml_escape(imdb_id.unwrap_or(""))
+         \x20 <premiered>{}</premiered>\n{genre_lines}{}{rating_line}\
+         \x20 <uniqueid type=\"imdb\">{}</uniqueid>\n\
+         \x20 <uniqueid type=\"tmdb\" default=\"true\">{}</uniqueid>\n</tvshow>\n",
+        xml_escape(&info.name),
+        xml_escape(info.plot.as_deref().unwrap_or("")),
+        xml_escape(info.first_air_date.as_deref().unwrap_or("")),
+        billing_lines(&info.billing),
+        xml_escape(info.imdb_id.as_deref().unwrap_or("")),
+        info.tmdb_id
     )
 }
 
@@ -2104,6 +2156,7 @@ fn render_nfo(info: &tmdb::MovieInfo, rating: Option<f64>, imdb_id: Option<&str>
     for director in &info.directors {
         out.push_str(&format!("  <director>{}</director>\n", xml_escape(director)));
     }
+    out.push_str(&billing_lines(&info.billing));
     // The set (TMDB collection) and imdb uniqueid are always written,
     // possibly empty, so the upgrade checks can tell "TMDB has nothing"
     // apart from "predates the feature". Flat <set> is Kodi's legacy form,
@@ -2127,6 +2180,47 @@ fn render_nfo(info: &tmdb::MovieInfo, rating: Option<f64>, imdb_id: Option<&str>
 mod tests {
     use super::*;
 
+    fn series() -> tmdb::SeriesInfo {
+        tmdb::SeriesInfo {
+            tmdb_id: 218342,
+            name: "Blue Lights".into(),
+            poster_path: None,
+            plot: Some("p".into()),
+            imdb_id: Some("tt21307994".into()),
+            first_air_date: Some("2000-10-15".into()),
+            genres: vec!["Crime".into(), "Action & Adventure".into()],
+            billing: Billing {
+                tagline: Some("On the beat.".into()),
+                certificate: Some("TV-MA".into()),
+                studios: vec!["BBC One".into()],
+                cast: vec![media_db::CastMember { name: "Siân Brooke".into(), role: Some("Grace \"G\" Ellis".into()) }],
+            },
+        }
+    }
+
+    #[test]
+    fn the_billing_is_written_and_its_absence_marks_an_upgrade() {
+        let show = render_show_nfo(&series(), None);
+        for line in [
+            "<genre>Crime</genre>\n",
+            "<genre>Action &amp; Adventure</genre>\n",
+            "<tagline>On the beat.</tagline>\n",
+            "<mpaa>TV-MA</mpaa>\n",
+            "<studio>BBC One</studio>\n",
+            "<name>Siân Brooke</name>\n    <role>Grace &quot;G&quot; Ellis</role>\n",
+        ] {
+            assert!(show.contains(line), "{line} in {show}");
+        }
+        let written = probe(&show);
+        assert!(written.has_billing);
+        // From here on the series is looked up by id, not by name.
+        assert_eq!((written.tmdb_id, written.imdb_id.as_deref()), (Some(218342), Some("tt21307994")));
+        let nothing = billing_lines(&Billing::default());
+        assert_eq!(nothing, "  <mpaa></mpaa>\n");
+        assert!(probe(&nothing).has_billing, "TMDB had none: don't ask again");
+        assert!(!probe("<tvshow><title>x</title><plot>p</plot></tvshow>").has_billing);
+    }
+
     #[test]
     fn with_rating_slots_in_before_the_imdb_id_once() {
         let bare = render_episode_nfo("Blue Lights", 4, 1, "T", "P", None, Some("tt36388325"), Some("2026-09-29"));
@@ -2136,11 +2230,8 @@ mod tests {
             render_episode_nfo("Blue Lights", 4, 1, "T", "P", Some(7.5), Some("tt36388325"), Some("2026-09-29"))
         );
         assert_eq!(with_rating(&patched, 8.0), None);
-        let show = render_show_nfo("Blue Lights", None, None, Some("tt21307994"), None);
-        assert_eq!(
-            with_rating(&show, 8.2).unwrap(),
-            render_show_nfo("Blue Lights", None, Some(8.2), Some("tt21307994"), None)
-        );
+        let show = series();
+        assert_eq!(with_rating(&render_show_nfo(&show, None), 8.2).unwrap(), render_show_nfo(&show, Some(8.2)));
         assert_eq!(uniqueid(&bare, "imdb"), Some("tt36388325"));
         assert_eq!(uniqueid(&render_episode_nfo("S", 1, 1, "T", "", None, None, None), "imdb"), None);
     }
@@ -2173,7 +2264,7 @@ mod tests {
         assert!(probe(&ep_undated).has_aired, "an empty tag still counts as written");
         assert!(!probe("<!-- generated by media-enrich (TMDB) -->\n<episodedetails><title>x</title><plot>p</plot><uniqueid type=\"imdb\">tt0000001</uniqueid></episodedetails>").has_aired);
 
-        let show = render_show_nfo("Show", Some("p"), None, Some("tt0000003"), Some("2000-10-15"));
+        let show = render_show_nfo(&series(), None);
         assert!(show.contains("<premiered>2000-10-15</premiered>"));
         assert!(probe(&show).has_premiered);
         assert!(!probe("<tvshow><title>x</title><plot>p</plot></tvshow>").has_premiered);

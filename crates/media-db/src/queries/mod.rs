@@ -11,7 +11,7 @@ use std::hash::Hash;
 use anyhow::Result;
 use rusqlite::{Connection, Row};
 
-use crate::models::{BrowseItem, StreamInfo};
+use crate::models::{Billing, BrowseItem, StreamInfo};
 
 /// The files columns behind StreamInfo, for the end of an item SELECT;
 /// `streams_from_row` reads them back from the index of the first. A macro
@@ -35,6 +35,17 @@ pub(crate) fn streams_from_row(row: &Row, first: usize) -> rusqlite::Result<Stre
         dynamic_range: row.get(first + 6)?,
         audio_languages: row.get(first + 7)?,
     })
+}
+
+/// The four columns behind Billing, for `billing_from_row` to read back
+/// from the index of the first.
+pub(crate) fn billing_from_row(row: &Row, first: usize) -> rusqlite::Result<Billing> {
+    Ok(Billing::from_columns(
+        row.get(first)?,
+        row.get(first + 1)?,
+        row.get(first + 2)?,
+        row.get(first + 3)?,
+    ))
 }
 
 /// Collapse items sharing a key ("the same movie in several qualities")
@@ -65,6 +76,9 @@ pub fn merge_renditions<K: Eq + Hash>(
         kept.genre = kept.genre.take().or(item.genre);
         kept.director = kept.director.take().or(item.director);
         kept.aired = kept.aired.take().or(item.aired);
+        if kept.billing == Billing::default() {
+            kept.billing = item.billing;
+        }
         if incoming.quality() > kept.primary_rendition().quality() {
             let old_primary = kept.primary_rendition();
             kept.set_primary(incoming);

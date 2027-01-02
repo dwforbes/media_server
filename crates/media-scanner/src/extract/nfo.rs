@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use anyhow::Result;
+use media_db::{Billing, CastMember};
 use quick_xml::events::{BytesRef, Event};
 use quick_xml::Reader;
 
@@ -25,6 +26,8 @@ pub struct NfoData {
     pub aired: Option<String>,
     /// Series <premiered> (tvshow.nfo), the same form.
     pub premiered: Option<String>,
+    /// <tagline>, <mpaa>, <studio> and <actor>.
+    pub billing: Billing,
 }
 
 /// A date as Kodi writes it — "2001-10-14" — or the year alone. Anything
@@ -94,11 +97,18 @@ fn clean(value: &str) -> String {
         .collect()
 }
 
+/// The same as a single line, for what is a name or a phrase.
+fn one_line(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn parse(text: &str) -> Result<NfoData> {
     let mut reader = Reader::from_str(text);
     let mut data = NfoData::default();
     let mut current: Option<String> = None;
     let mut uniqueid_is_imdb = false;
+    // The <actor> being read: its <name> and <role>.
+    let mut actor: Option<(Option<String>, Option<String>)> = None;
     // The reader hands character and entity references over as events of
     // their own, so an element's text is reassembled until its end tag.
     let mut buf = String::new();
@@ -115,13 +125,23 @@ fn parse(text: &str) -> Result<NfoData> {
                         .and_then(|a| a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok())
                         .is_some_and(|v| v == "imdb");
                 }
+                if name == "actor" {
+                    actor = Some((None, None));
+                }
                 current = Some(name);
                 buf.clear();
             }
             Event::Text(t) if current.is_some() => buf.push_str(&t.xml10_content()?),
             Event::CData(c) if current.is_some() => buf.push_str(&c.decode()?),
             Event::GeneralRef(r) if current.is_some() => buf.push_str(&resolve_ref(&r)?),
-            Event::End(_) => {
+            Event::End(e) => {
+                if e.local_name().as_ref() == b"actor" {
+                    if let Some((Some(name), role)) = actor.take() {
+                        if data.billing.cast.len() < Billing::MAX_CAST {
+                            data.billing.cast.push(CastMember { name, role });
+                        }
+                    }
+                }
                 let Some(element) = current.take() else { continue };
                 let value = clean(buf.trim());
                 buf.clear();
@@ -170,6 +190,25 @@ fn parse(text: &str) -> Result<NfoData> {
                     "set" => {
                         data.set.get_or_insert(value);
                     }
+                    "tagline" => {
+                        data.billing.tagline.get_or_insert(one_line(&value));
+                    }
+                    "mpaa" => {
+                        data.billing.certificate.get_or_insert(one_line(&value));
+                    }
+                    "studio" if data.billing.studios.len() < Billing::MAX_STUDIOS => {
+                        data.billing.studios.push(one_line(&value));
+                    }
+                    "name" => {
+                        if let Some((name, _)) = &mut actor {
+                            name.get_or_insert(one_line(&value));
+                        }
+                    }
+                    "role" => {
+                        if let Some((_, role)) = &mut actor {
+                            role.get_or_insert(one_line(&value));
+                        }
+                    }
                     "genre" => data.genres.push(value),
                     "director" => data.directors.push(value),
                     "rating" => {
@@ -196,7 +235,7 @@ fn parse(text: &str) -> Result<NfoData> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{parse, Billing};
 
     #[test]
     fn parses_tvshow_nfo() {
@@ -239,6 +278,28 @@ mod tests {
             let data = parse(&format!("<episodedetails><aired>{odd}</aired></episodedetails>")).unwrap();
             assert_eq!(data.aired, None, "{odd}");
         }
+    }
+
+    #[test]
+    fn parses_the_billing() {
+        let billing = parse(
+            "<movie><title>Heat</title><set><name>Not an actor</name></set>\n\
+             <tagline>A Los Angeles\n  crime saga</tagline><mpaa>R</mpaa>\n\
+             <studio>Warner Bros.</studio><studio>Regency</studio>\n\
+             <actor><name>Al Pacino</name><role>Lt. Vincent &quot;Vin&quot; Hanna</role><order>0</order></actor>\n\
+             <actor><role>Nobody in particular</role></actor>\n\
+             <actor>\n  <name>Val\tKilmer</name>\n  <role/>\n  <thumb>http://x/y.jpg</thumb>\n</actor></movie>",
+        )
+        .unwrap()
+        .billing;
+        assert_eq!(billing.tagline.as_deref(), Some("A Los Angeles crime saga"));
+        assert_eq!(billing.certificate.as_deref(), Some("R"));
+        assert_eq!(billing.studios, ["Warner Bros.", "Regency"]);
+        let cast: Vec<_> = billing.cast.iter().map(|c| (c.name.as_str(), c.role.as_deref())).collect();
+        assert_eq!(cast, [("Al Pacino", Some("Lt. Vincent \"Vin\" Hanna")), ("Val Kilmer", None)]);
+
+        let crowd = "<actor><name>Extra</name></actor>".repeat(40);
+        assert_eq!(parse(&format!("<movie>{crowd}</movie>")).unwrap().billing.cast.len(), Billing::MAX_CAST);
     }
 
     #[test]

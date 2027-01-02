@@ -1,6 +1,6 @@
 /// Schema version stored in SQLite's `user_version` pragma. Bump when adding
 /// a migration below; the server refuses to open a mismatched database.
-pub const SCHEMA_VERSION: i32 = 18;
+pub const SCHEMA_VERSION: i32 = 19;
 
 /// Migrations indexed by target version: MIGRATIONS[0] takes 0 -> 1, etc.
 pub const MIGRATIONS: &[&str] = &[
@@ -247,5 +247,23 @@ pub const MIGRATIONS: &[&str] = &[
     ALTER TABLE files ADD COLUMN dynamic_range TEXT;
     ALTER TABLE files ADD COLUMN audio_languages TEXT;
     UPDATE files SET nfo_mtime = -1 WHERE kind IN ('movies','tv');
+    "#,
+    // 18 -> 19: tagline, age certificate, studios and cast from the movie
+    // and tvshow.nfo sidecars, and a series' genres. Studios and actors
+    // are lists, one to a line, an actor's role after a tab; genres are
+    // comma-separated, as the queries give a film's. The nfo-stale poke
+    // re-reads the movies that have a sidecar (a hand-written one may
+    // carry these already); tvshow.nfo is re-read on every reconcile.
+    r#"
+    ALTER TABLE movies ADD COLUMN tagline TEXT;
+    ALTER TABLE movies ADD COLUMN certificate TEXT;
+    ALTER TABLE movies ADD COLUMN studios TEXT;
+    ALTER TABLE movies ADD COLUMN actors TEXT;
+    ALTER TABLE tv_series ADD COLUMN genres TEXT;
+    ALTER TABLE tv_series ADD COLUMN tagline TEXT;
+    ALTER TABLE tv_series ADD COLUMN certificate TEXT;
+    ALTER TABLE tv_series ADD COLUMN studios TEXT;
+    ALTER TABLE tv_series ADD COLUMN actors TEXT;
+    UPDATE files SET nfo_mtime = -1 WHERE kind = 'movies' AND nfo_mtime IS NOT NULL;
     "#,
 ];

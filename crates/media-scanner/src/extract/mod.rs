@@ -10,7 +10,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use media_db::queries::{files, movies, music, tv};
-use media_db::{MediaKind, Root, TechInfo};
+use media_db::{Billing, MediaKind, Root, TechInfo};
 use rusqlite::Connection;
 
 /// How an extraction ended.
@@ -100,6 +100,7 @@ fn try_extract(
             let mut plot = None;
             let mut imdb_id = None;
             let mut collection = None;
+            let mut billing = Billing::default();
             if let Some(nfo) = nfo::read_sidecar(&abs) {
                 if let Some(t) = nfo.title {
                     title = t;
@@ -115,11 +116,12 @@ fn try_extract(
                 plot = nfo.plot;
                 imdb_id = nfo.imdb_id;
                 collection = nfo.set;
+                billing = nfo.billing;
             }
             let sort = nameparse::sort_title(&title);
             movies::finalize_movie(
                 conn, file_id, &tech, &title, &sort, year, rating, plot.as_deref(),
-                imdb_id.as_deref(), collection.as_deref(), &genres, &directors,
+                imdb_id.as_deref(), collection.as_deref(), &genres, &directors, &billing,
             )?;
             store_segments(conn, file_id, &abs, &tech, &chapters)?;
         }
@@ -324,10 +326,15 @@ pub fn ingest_tv_dir_nfo(conn: &Connection, root: &Root, rel: &str) -> Result<()
         let Some(series) = data.title.clone().or_else(|| dir_name(dir)) else { return Ok(()) };
         // <premiered> as Kodi writes it; a hand-written <year> stands in.
         let premiered = data.premiered.clone().or_else(|| data.year.map(|y| y.to_string()));
-        tv::upsert_series(
-            conn, &series, data.plot.as_deref(), data.rating, data.imdb_id.as_deref(),
-            premiered.as_deref(),
-        )?;
+        let meta = tv::SeriesMeta {
+            plot: data.plot,
+            rating: data.rating,
+            imdb_id: data.imdb_id,
+            premiered,
+            genres: (!data.genres.is_empty()).then(|| data.genres.join(", ")),
+            billing: data.billing,
+        };
+        tv::upsert_series(conn, &series, &meta)?;
         tracing::debug!("ingested series metadata for {series:?} from {}/{rel}", root.path);
     } else {
         // season.nfo: series from <showtitle> (else the folder above the

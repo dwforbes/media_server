@@ -1,4 +1,4 @@
-use media_db::{BrowseItem, MediaKind};
+use media_db::{Billing, BrowseItem, MediaKind};
 
 use crate::tree::{About, Entry};
 
@@ -48,16 +48,16 @@ fn render_imdb_id(out: &mut String, imdb_id: Option<&str>) {
     }
 }
 
-/// A plot and a score, where clients look for them. Most show
+/// A plot, a score and a tagline, where clients look for them. Most show
 /// dc:description and nothing else, and no standard property holds a score
-/// (upnp:rating is the age certificate), so the score leads the
+/// (upnp:rating is the age certificate) or a tagline, so those lead the
 /// description. Kodi reads the plot from upnp:longDescription and the
 /// score from its own xbmc:rating.
-fn render_description(out: &mut String, plot: Option<&str>, rating: Option<f64>) {
+fn render_description(out: &mut String, plot: Option<&str>, rating: Option<f64>, tagline: Option<&str>) {
     let plot = plot.filter(|p| !p.is_empty());
     let rating = rating.filter(|r| *r > 0.0);
     let score = rating.map(|r| format!("IMDb {r:.1}/10"));
-    let parts: Vec<&str> = [score.as_deref(), plot].into_iter().flatten().collect();
+    let parts: Vec<&str> = [score.as_deref(), tagline, plot].into_iter().flatten().collect();
     if !parts.is_empty() {
         out.push_str(&format!("<dc:description>{}</dc:description>", xml_escape(&parts.join(" · "))));
     }
@@ -66,6 +66,26 @@ fn render_description(out: &mut String, plot: Option<&str>, rating: Option<f64>)
     }
     if let Some(rating) = rating {
         out.push_str(&format!("<xbmc:rating>{rating:.1}</xbmc:rating>"));
+    }
+}
+
+/// The rest of the billing, each where UPnP has a property for it.
+fn render_billing(out: &mut String, billing: &Billing) {
+    if let Some(certificate) = &billing.certificate {
+        out.push_str(&format!("<upnp:rating>{}</upnp:rating>", xml_escape(certificate)));
+    }
+    for studio in &billing.studios {
+        out.push_str(&format!("<dc:publisher>{}</dc:publisher>", xml_escape(studio)));
+    }
+    for member in &billing.cast {
+        let role = member.role.as_ref().map(|r| format!(r#" role="{}""#, xml_escape(r))).unwrap_or_default();
+        out.push_str(&format!("<upnp:actor{role}>{}</upnp:actor>", xml_escape(&member.name)));
+    }
+}
+
+fn render_genre(out: &mut String, genre: Option<&str>) {
+    if let Some(genre) = genre {
+        out.push_str(&format!("<upnp:genre>{}</upnp:genre>", xml_escape(genre)));
     }
 }
 
@@ -108,16 +128,15 @@ fn render_item(out: &mut String, id: &str, parent: &str, item: &BrowseItem, base
     if let Some(date) = item.aired.clone().or(item.year.map(|y| y.to_string())) {
         render_date(out, &date);
     }
-    render_description(out, item.plot.as_deref(), item.rating);
-    if let Some(genre) = &item.genre {
-        out.push_str(&format!("<upnp:genre>{}</upnp:genre>", xml_escape(genre)));
-    }
+    render_description(out, item.plot.as_deref(), item.rating, item.billing.tagline.as_deref());
+    render_genre(out, item.genre.as_deref());
     if let Some(director) = &item.director {
         out.push_str(&format!(
             "<upnp:director>{}</upnp:director>",
             xml_escape(director)
         ));
     }
+    render_billing(out, &item.billing);
     if let Some(artist) = &item.artist {
         render_artist(out, artist);
     }
@@ -224,7 +243,9 @@ fn render_container(
     if let Some(date) = &about.date {
         render_date(out, date);
     }
-    render_description(out, about.plot.as_deref(), about.rating);
+    render_description(out, about.plot.as_deref(), about.rating, about.billing.tagline.as_deref());
+    render_genre(out, about.genre.as_deref());
+    render_billing(out, &about.billing);
     if let Some(artist) = &about.artist {
         render_artist(out, artist);
     }
@@ -340,7 +361,7 @@ mod tests {
     fn a_description_is_made_of_what_is_known() {
         let about = |plot: Option<&str>, rating| {
             let mut out = String::new();
-            render_description(&mut out, plot, rating);
+            render_description(&mut out, plot, rating, None);
             out
         };
         assert_eq!(

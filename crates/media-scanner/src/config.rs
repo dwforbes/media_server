@@ -105,6 +105,11 @@ pub struct EnrichConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub api_key_file: Option<PathBuf>,
+    /// Read by media-enrich: whose age certificates to use. Accepted here;
+    /// the scanner does not act on it.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub certificate_country: Option<String>,
     /// Read by media-enrich: retag hev1 HEVC MP4s as hvc1 (default on).
     /// Accepted here; the scanner does not act on it.
     #[serde(default = "default_true")]

@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::models::{BrowseItem, FileRow, MediaKind, Root, ServableFile, TechInfo};
-use crate::queries::{stream_columns, streams_from_row};
+use crate::queries::{billing_from_row, stream_columns, streams_from_row};
 
 // ---------------------------------------------------------------- roots
 
@@ -602,13 +602,17 @@ const ITEM_SELECT: &str = concat!("
              (SELECT group_concat(g.name, ', ') FROM movie_genres mg
                JOIN genres g ON g.id = mg.genre_id WHERE mg.file_id = f.id),
              (SELECT group_concat(g.name, ', ') FROM track_genres tg
-               JOIN genres g ON g.id = tg.genre_id WHERE tg.file_id = f.id)),
+               JOIN genres g ON g.id = tg.genre_id WHERE tg.file_id = f.id),
+             s.genres),
            (SELECT group_concat(d.name, ', ') FROM movie_directors md
              JOIN directors d ON d.id = md.director_id WHERE md.file_id = f.id),
+           m.tagline, COALESCE(m.certificate, s.certificate),
+           COALESCE(m.studios, s.studios), COALESCE(m.actors, s.actors),
            ", stream_columns!(), "
     FROM files f
     LEFT JOIN movies m        ON m.file_id  = f.id
     LEFT JOIN tv_episodes t   ON t.file_id  = f.id
+    LEFT JOIN tv_series s     ON s.name     = t.series
     LEFT JOIN music_tracks mu ON mu.file_id = f.id
     WHERE f.status = 'ready'");
 
@@ -650,7 +654,8 @@ fn item_from_row(row: &Row) -> rusqlite::Result<BrowseItem> {
     item.genre = row.get(27)?;
     item.director = row.get(28)?;
     item.episode_title = ep_title;
-    item.streams = streams_from_row(row, 29)?;
+    item.billing = billing_from_row(row, 29)?;
+    item.streams = streams_from_row(row, 33)?;
     Ok(item)
 }
 

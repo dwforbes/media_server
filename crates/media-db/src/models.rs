@@ -140,6 +140,65 @@ pub struct StreamInfo {
     pub audio_languages: Option<String>,
 }
 
+/// Someone in the cast, and whom they play when that is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CastMember {
+    pub name: String,
+    pub role: Option<String>,
+}
+
+/// What a poster carries besides the title, from a film's or a series'
+/// sidecar. An episode has its series'. No value holds a line break or a
+/// tab: two of the columns behind this are lists (see `studios_column`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Billing {
+    pub tagline: Option<String>,
+    /// The age certificate, as the sidecar has it: "PG-13", "TV-MA".
+    pub certificate: Option<String>,
+    /// A film's studios, a series' networks.
+    pub studios: Vec<String>,
+    /// The leads, first first.
+    pub cast: Vec<CastMember>,
+}
+
+impl Billing {
+    /// How many are kept. They go out with every item of every listing.
+    pub const MAX_CAST: usize = 10;
+    pub const MAX_STUDIOS: usize = 3;
+
+    /// One to a line.
+    pub(crate) fn studios_column(&self) -> Option<String> {
+        (!self.studios.is_empty()).then(|| self.studios.join("\n"))
+    }
+
+    /// One to a line, the role after a tab.
+    pub(crate) fn actors_column(&self) -> Option<String> {
+        let line = |c: &CastMember| match &c.role {
+            Some(role) => format!("{}\t{role}", c.name),
+            None => c.name.clone(),
+        };
+        (!self.cast.is_empty()).then(|| self.cast.iter().map(line).collect::<Vec<_>>().join("\n"))
+    }
+
+    pub(crate) fn from_columns(
+        tagline: Option<String>,
+        certificate: Option<String>,
+        studios: Option<String>,
+        actors: Option<String>,
+    ) -> Self {
+        let member = |line: &str| match line.split_once('\t') {
+            Some((name, role)) => CastMember { name: name.into(), role: Some(role.into()) },
+            None => CastMember { name: line.into(), role: None },
+        };
+        Billing {
+            tagline,
+            certificate,
+            studios: studios.iter().flat_map(|s| s.lines()).map(str::to_string).collect(),
+            cast: actors.iter().flat_map(|a| a.lines()).map(member).collect(),
+        }
+    }
+}
+
 /// One playable file of an item. An item usually has exactly one; a movie
 /// present in several qualities carries the extras here, best-first.
 #[derive(Debug, Clone)]
@@ -184,6 +243,7 @@ pub struct BrowseItem {
     pub art_file_id: Option<i64>,
     // movies / music
     pub year: Option<i64>,
+    /// All three kinds (an episode's is its series').
     pub genre: Option<String>,
     // movies
     pub director: Option<String>,
@@ -192,6 +252,8 @@ pub struct BrowseItem {
     pub imdb_id: Option<String>,
     /// movies / tv
     pub plot: Option<String>,
+    /// movies / tv (an episode's is its series', without the tagline).
+    pub billing: Billing,
     // music
     pub artist: Option<String>,
     /// The tag-level album artist, when set.
@@ -230,6 +292,7 @@ impl BrowseItem {
             rating: None,
             imdb_id: None,
             plot: None,
+            billing: Billing::default(),
             artist: None,
             album_artist: None,
             album: None,

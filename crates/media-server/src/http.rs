@@ -438,14 +438,15 @@ fn class_allows(classes: &[String], kind: media_db::MediaKind) -> bool {
         })
 }
 
-/// Everything a search term is matched against.
+/// Everything a search term is matched against. Not an episode's genre:
+/// it is the whole series', and "comedy" would bring every episode of each.
 fn search_haystack(item: &media_db::BrowseItem) -> String {
     let mut hay = item.title.to_lowercase();
     for extra in [
         &item.series,
         &item.artist,
         &item.album,
-        &item.genre,
+        if item.kind == media_db::MediaKind::Tv { &None } else { &item.genre },
         &item.director,
     ] {
         if let Some(value) = extra {

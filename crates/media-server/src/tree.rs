@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Result};
 use media_db::queries::{files, movies, music, tv};
-use media_db::{BrowseItem, MediaKind};
+use media_db::{Billing, BrowseItem, MediaKind};
 use rusqlite::Connection;
 
 use crate::objectid::ObjectId;
@@ -57,6 +57,9 @@ pub struct About {
     pub series: Option<String>,
     pub season: Option<i64>,
     pub artist: Option<String>,
+    /// Comma-separated.
+    pub genre: Option<String>,
+    pub billing: Billing,
 }
 
 /// One DIDL-Lite entry, fully resolved (ids as strings, parent included).
@@ -128,6 +131,8 @@ fn series_container(
         rating: meta.rating,
         date: meta.premiered.or(year.map(|y| y.to_string())),
         series: Some(series.to_string()),
+        genre: meta.genres,
+        billing: meta.billing,
         ..About::default()
     }))
 }
@@ -567,6 +572,16 @@ mod tests {
     use media_db::queries::music::TrackMeta;
     use media_db::TechInfo;
 
+    fn billing(tagline: &str, certificate: &str, studio: &str, lead: &str) -> Billing {
+        let member = |name: &str, role: Option<&str>| media_db::CastMember { name: name.into(), role: role.map(Into::into) };
+        Billing {
+            tagline: Some(tagline.into()),
+            certificate: Some(certificate.into()),
+            studios: vec![studio.into(), "Other & Co".into()],
+            cast: vec![member(lead, Some("The \"Lead\"")), member("Un Credited", None)],
+        }
+    }
+
     /// A film in two copies, only the lesser with a sidecar; an episode of
     /// a described series; a track on a dated album.
     fn library(dir: &std::path::Path) -> Connection {
@@ -584,15 +599,25 @@ mod tests {
         movies::finalize_movie(
             &mut conn, hd, &tech, "Heat", "Heat", Some(1995), Some(8.3), Some("A thief & a cop."),
             Some("tt0113277"), None, &["Crime".into()], &["Michael Mann".into()],
+            &billing("A crime saga.", "R", "Warner", "Al Pacino"),
         )
         .unwrap();
-        movies::finalize_movie(&mut conn, uhd, &tech, "Heat", "Heat", Some(1995), None, None, None, None, &[], &[]).unwrap();
+        movies::finalize_movie(&mut conn, uhd, &tech, "Heat", "Heat", Some(1995), None, None, None, None, &[], &[], &Billing::default()).unwrap();
         let ep = add(&conn, MediaKind::Tv, "e.mp4", 1);
         tv::finalize_episode(
             &mut conn, ep, &tech, "Show", 2, 3, "Pilot", Some("It begins."), Some(7.9), Some("tt0000002"), Some("2001-03-04"),
         )
         .unwrap();
-        tv::upsert_series(&conn, "Show", Some("All of it."), Some(9.0), Some("tt0000001"), Some("2000-10-15")).unwrap();
+        let meta = tv::SeriesMeta {
+            plot: Some("All of it.".into()),
+            rating: Some(9.0),
+            imdb_id: Some("tt0000001".into()),
+            premiered: Some("2000-10-15".into()),
+            genres: Some("Drama, Comedy".into()),
+            billing: billing("See it.", "TV-MA", "HBO", "Ann Actor"),
+        };
+        // Named as its folder is, which need not be as the episodes have it.
+        tv::upsert_series(&conn, "SHOW", &meta).unwrap();
         tv::upsert_season(&conn, "Show", 2, Some("The second year.")).unwrap();
         let track = add(&conn, MediaKind::Music, "s.flac", 1);
         let meta = TrackMeta {
@@ -628,11 +653,13 @@ mod tests {
         // The better copy leads and has no sidecar; the other speaks for both.
         let film = [
             "<dc:date>1995-01-01</dc:date>",
-            "<dc:description>IMDb 8.3/10 · A thief &amp; a cop.</dc:description>",
+            "<dc:description>IMDb 8.3/10 · A crime saga. · A thief &amp; a cop.</dc:description>",
             "<upnp:longDescription>A thief &amp; a cop.</upnp:longDescription>",
             "<xbmc:rating>8.3</xbmc:rating>",
             "<upnp:genre>Crime</upnp:genre>",
-            "<upnp:director>Michael Mann</upnp:director>",
+            "<upnp:director>Michael Mann</upnp:director><upnp:rating>R</upnp:rating>",
+            "<dc:publisher>Warner</dc:publisher><dc:publisher>Other &amp; Co</dc:publisher>",
+            "<upnp:actor role=\"The &quot;Lead&quot;\">Al Pacino</upnp:actor><upnp:actor>Un Credited</upnp:actor>",
         ];
         has(&listed(&ObjectId::MoviesAll), &film);
         has(&listed(&folder(MediaKind::Movies)), &film);
@@ -642,6 +669,9 @@ mod tests {
             "<dc:date>2001-03-04</dc:date>",
             "<dc:description>IMDb 7.9/10 · It begins.</dc:description>",
             "<upnp:programTitle>Pilot</upnp:programTitle>",
+            // The series' own, but for the tagline.
+            "<upnp:genre>Drama, Comedy</upnp:genre><upnp:rating>TV-MA</upnp:rating><dc:publisher>HBO</dc:publisher>",
+            "<upnp:actor role=\"The &quot;Lead&quot;\">Ann Actor</upnp:actor>",
             "<upnp:seriesTitle>Show</upnp:seriesTitle><upnp:episodeSeason>2</upnp:episodeSeason>",
         ];
         for xml in [listed(&season), listed(&ObjectId::TvRecent), listed(&folder(MediaKind::Tv)), alone(&item(&season))] {
@@ -652,8 +682,10 @@ mod tests {
         for xml in [listed(&ObjectId::Tv), alone(&series)] {
             has(&xml, &[
                 "<dc:date>2000-10-15</dc:date>",
-                "<dc:description>IMDb 9.0/10 · All of it.</dc:description>",
+                "<dc:description>IMDb 9.0/10 · See it. · All of it.</dc:description>",
                 "<upnp:longDescription>All of it.</upnp:longDescription>",
+                "<upnp:genre>Drama, Comedy</upnp:genre><upnp:rating>TV-MA</upnp:rating><dc:publisher>HBO</dc:publisher>",
+                "<upnp:actor role=\"The &quot;Lead&quot;\">Ann Actor</upnp:actor>",
                 "<upnp:seriesTitle>Show</upnp:seriesTitle>",
             ]);
         }

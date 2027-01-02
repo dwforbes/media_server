@@ -98,6 +98,9 @@ embed_subtitles = true
 # A file holding the TMDB key and nothing else, where the environment
 # can't carry it (Windows).
 #api_key_file = 'C:\ProgramData\MediaServer\library\tmdb.key'
+# Whose age certificates to use (PG-13, TV-MA), as a two-letter country
+# code. To change those already fetched: media-enrich --refresh.
+#certificate_country = "US"
 # No TMDB key: leave out posters and plots, and do only the steps above.
 #skip_tmdb = true
 

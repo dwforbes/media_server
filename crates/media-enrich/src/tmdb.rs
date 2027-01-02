@@ -1,9 +1,13 @@
 use std::collections::HashMap;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use media_db::{Billing, CastMember};
 use serde_json::Value;
 
 const BASE: &str = "https://api.themoviedb.org/3";
+
+/// Seconds to wait before asking again after a failure that may pass.
+const RETRY_WAITS: [u64; 2] = if cfg!(test) { [0, 0] } else { [2, 10] };
 
 #[derive(Clone)]
 pub struct MovieInfo {
@@ -17,8 +21,10 @@ pub struct MovieInfo {
     pub imdb_id: Option<String>,
     /// TMDB collection ("Harry Potter Collection") — franchise membership.
     pub collection: Option<String>,
+    pub billing: Billing,
 }
 
+#[derive(Clone)]
 pub struct SeriesInfo {
     pub tmdb_id: i64,
     pub name: String,
@@ -27,6 +33,8 @@ pub struct SeriesInfo {
     pub imdb_id: Option<String>,
     /// First air date, ISO (YYYY-MM-DD).
     pub first_air_date: Option<String>,
+    pub genres: Vec<String>,
+    pub billing: Billing,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,24 +62,99 @@ fn iso_date(v: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A text field, or nothing (TMDB sends "" for what it doesn't know).
+fn text(v: &Value, key: &str) -> Option<String> {
+    v.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// The names in a list of things that have one: genres, studios, networks.
+fn names(v: &Value, key: &str) -> Vec<String> {
+    v.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(|n| text(n, "name")).collect()
+}
+
+/// The entry for one country in a list with one for each.
+fn for_country<'a>(list: Option<&'a Value>, country: &str) -> Option<&'a Value> {
+    list?.as_array()?.iter().find(|r| r.get("iso_3166_1").and_then(Value::as_str) == Some(country))
+}
+
+/// A film's age certificate: the one of its cinema release where there is
+/// one, as discs and streams often go unrated.
+fn movie_certificate(details: &Value, country: &str) -> Option<String> {
+    let releases = for_country(details.pointer("/release_dates/results"), country)?;
+    releases
+        .get("release_dates")?
+        .as_array()?
+        .iter()
+        .filter_map(|r| Some((text(r, "certification")?, r.get("type").and_then(Value::as_i64))))
+        .min_by_key(|(_, kind)| match kind {
+            Some(3) => 0, // theatrical
+            Some(2) => 1, // theatrical, limited
+            _ => 2,
+        })
+        .map(|(certificate, _)| certificate)
+}
+
+/// The leads, in TMDB's order: a film's by billing, a series' by how many
+/// episodes they are in (and there with a role for each part played).
+fn cast(list: Option<&Value>) -> Vec<CastMember> {
+    list.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let role = text(p, "character").or_else(|| text(p.pointer("/roles/0")?, "character"));
+            Some(CastMember { name: text(p, "name")?, role })
+        })
+        .take(Billing::MAX_CAST)
+        .collect()
+}
+
+fn first_studios(mut studios: Vec<String>) -> Vec<String> {
+    studios.truncate(Billing::MAX_STUDIOS);
+    studios
+}
+
+fn movie_billing(details: &Value, country: &str) -> Billing {
+    Billing {
+        tagline: text(details, "tagline"),
+        certificate: movie_certificate(details, country),
+        studios: first_studios(names(details, "production_companies")),
+        cast: cast(details.pointer("/credits/cast")),
+    }
+}
+
+fn series_billing(details: &Value, country: &str) -> Billing {
+    Billing {
+        tagline: text(details, "tagline"),
+        certificate: for_country(details.pointer("/content_ratings/results"), country)
+            .and_then(|r| text(r, "rating")),
+        studios: first_studios(names(details, "networks")),
+        cast: cast(details.pointer("/aggregate_credits/cast")),
+    }
+}
+
 pub struct Tmdb {
     client: reqwest::blocking::Client,
+    base: String,
     key: String,
     /// A TMDB "API Read Access Token" (v4, a JWT) goes in the Authorization
     /// header; a classic v3 key goes in the api_key query parameter.
     bearer: bool,
+    /// Whose age certificates to take, as ISO 3166-1 has it: "US".
+    country: String,
 }
 
 impl Tmdb {
-    pub fn new(key: String) -> Self {
+    pub fn new(key: String, country: &str) -> Self {
         let bearer = key.starts_with("eyJ");
         Tmdb {
             client: reqwest::blocking::Client::builder()
                 .timeout(std::time::Duration::from_secs(15))
                 .build()
                 .expect("building HTTP client"),
+            base: BASE.to_string(),
             key,
             bearer,
+            country: country.trim().to_uppercase(),
         }
     }
 
@@ -83,9 +166,24 @@ impl Tmdb {
     }
 
     /// Like get, but a 404 is Ok(None) — the id-addressed endpoints use
-    /// it to tell "no such movie" apart from a real failure.
+    /// it to tell "no such movie" apart from a real failure. What may pass
+    /// (a timeout, a busy server) is given two more chances: a library is
+    /// hundreds of calls, and a failure ends the run.
     fn get_opt(&self, path: &str, params: &[(&str, &str)]) -> Result<Option<Value>> {
-        let mut request = self.client.get(format!("{BASE}{path}")).query(params);
+        for wait in RETRY_WAITS {
+            match self.request(path, params) {
+                Ok(answer) => return Ok(answer),
+                Err((err, false)) => return Err(err),
+                Err((err, true)) => tracing::warn!("{err:#}; trying again in {wait}s"),
+            }
+            std::thread::sleep(std::time::Duration::from_secs(wait));
+        }
+        self.request(path, params).map_err(|(err, _)| err)
+    }
+
+    /// One request; an error comes with whether it may pass.
+    fn request(&self, path: &str, params: &[(&str, &str)]) -> Result<Option<Value>, (anyhow::Error, bool)> {
+        let mut request = self.client.get(format!("{}{path}", self.base)).query(params);
         if self.bearer {
             request = request.bearer_auth(&self.key);
         } else {
@@ -96,22 +194,25 @@ impl Tmdb {
         let response = request
             .send()
             .map_err(reqwest::Error::without_url)
-            .context("TMDB request failed")?;
+            .context("TMDB request failed")
+            .map_err(|err| (err, true))?;
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            bail!("TMDB rejected the API key (401) — check TMDB_API_KEY");
+            return Err((anyhow!("TMDB rejected the API key (401) — check TMDB_API_KEY"), false));
         }
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
         if !status.is_success() {
-            bail!("TMDB {path} returned {status}");
+            let busy = status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS;
+            return Err((anyhow!("TMDB {path} returned {status}"), busy));
         }
         response
             .json()
             .map(Some)
             .map_err(reqwest::Error::without_url)
             .context("parsing TMDB response")
+            .map_err(|err| (err, true))
     }
 
     /// Best match for (title, year). Search precision matters: TMDB's
@@ -142,27 +243,17 @@ impl Tmdb {
         self.movie_details(tmdb_id, "")
     }
 
-    /// One details call (credits and external ids appended) supplies
-    /// genres, directors, imdb id, and collection membership together.
+    /// One details call (credits, external ids and releases appended)
+    /// supplies everything a movie's sidecar holds but the IMDb rating.
     fn movie_details(&self, tmdb_id: i64, fallback_title: &str) -> Result<Option<MovieInfo>> {
         let title = fallback_title;
         let Some(details) = self.get_opt(
             &format!("/movie/{tmdb_id}"),
-            &[("append_to_response", "credits,external_ids")],
+            &[("append_to_response", "credits,external_ids,release_dates")],
         )?
         else {
             return Ok(None);
         };
-        let genres = details
-            .get("genres")
-            .and_then(|g| g.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|g| g.get("name").and_then(Value::as_str))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
         let directors = details
             .pointer("/credits/crew")
             .and_then(|c| c.as_array())
@@ -202,7 +293,8 @@ impl Tmdb {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
-            genres,
+            genres: names(&details, "genres"),
+            billing: movie_billing(&details, &self.country),
             directors,
             poster_path: details
                 .get("poster_path")
@@ -213,11 +305,22 @@ impl Tmdb {
         }))
     }
 
-
-    /// Best TV-series match by name. The search hit settles the identity;
-    /// one follow-up details call supplies the overview and IMDb id (the
-    /// search response has no external ids).
-    pub fn find_series(&self, name: &str) -> Result<Option<SeriesInfo>> {
+    /// A series by the id its tvshow.nfo has, so that a sidecar rewritten
+    /// for a new field stays about the same series; by name, TMDB's best
+    /// match, when it has none that TMDB knows.
+    pub fn series(&self, name: &str, tmdb_id: Option<i64>, imdb_id: Option<&str>) -> Result<Option<SeriesInfo>> {
+        let known = match (tmdb_id, imdb_id) {
+            (Some(id), _) => Some(id),
+            (None, Some(imdb_id)) => self
+                .get_opt(&format!("/find/{imdb_id}"), &[("external_source", "imdb_id")])?
+                .and_then(|found| found.pointer("/tv_results/0/id").and_then(Value::as_i64)),
+            (None, None) => None,
+        };
+        if let Some(id) = known {
+            if let Some(info) = self.series_details(id, name)? {
+                return Ok(Some(info));
+            }
+        }
         let json = self.get("/search/tv", &[("query", name), ("include_adult", "false")])?;
         let Some(hit) = json
             .get("results")
@@ -227,43 +330,37 @@ impl Tmdb {
             return Ok(None);
         };
         let tmdb_id = hit.get("id").and_then(Value::as_i64).context("result missing id")?;
-        let details = self
-            .get_opt(&format!("/tv/{tmdb_id}"), &[("append_to_response", "external_ids")])
-            .unwrap_or(None);
-        let source = details.as_ref().unwrap_or(hit);
+        self.series_details(tmdb_id, name)
+    }
+
+    /// One details call for everything a tvshow.nfo holds but the rating.
+    fn series_details(&self, tmdb_id: i64, fallback_name: &str) -> Result<Option<SeriesInfo>> {
+        let Some(details) = self.get_opt(
+            &format!("/tv/{tmdb_id}"),
+            &[("append_to_response", "external_ids,content_ratings,aggregate_credits")],
+        )?
+        else {
+            return Ok(None);
+        };
         Ok(Some(SeriesInfo {
             tmdb_id,
-            name: source
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or(name)
-                .to_string(),
-            poster_path: source
-                .get("poster_path")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            plot: source
-                .get("overview")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            imdb_id: details
-                .as_ref()
-                .and_then(|d| d.pointer("/external_ids/imdb_id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
-            first_air_date: iso_date(source.get("first_air_date")),
+            name: text(&details, "name").unwrap_or_else(|| fallback_name.to_string()),
+            poster_path: text(&details, "poster_path"),
+            plot: text(&details, "overview"),
+            imdb_id: details.get("external_ids").and_then(|ids| text(ids, "imdb_id")),
+            first_air_date: iso_date(details.get("first_air_date")),
+            genres: names(&details, "genres"),
+            billing: series_billing(&details, &self.country),
         }))
     }
 
     /// One season of a series — its overview and every episode's
     /// (title, overview). One API call covers the whole season.
     pub fn season_details(&self, series_id: i64, season: i64) -> Result<SeasonInfo> {
-        let json = match self.get(&format!("/tv/{series_id}/season/{season}"), &[]) {
-            Ok(j) => j,
-            // A season TMDB doesn't know just yields no data.
-            Err(_) => return Ok(SeasonInfo::default()),
+        // A season TMDB doesn't know just yields no data. A failure must
+        // not: it would be written down as "TMDB has nothing", for good.
+        let Some(json) = self.get_opt(&format!("/tv/{series_id}/season/{season}"), &[])? else {
+            return Ok(SeasonInfo::default());
         };
         let mut out = SeasonInfo {
             overview: json
@@ -300,19 +397,9 @@ impl Tmdb {
 
     /// The IMDb id for one episode.
     pub fn episode_imdb_id(&self, series_id: i64, season: i64, episode: i64) -> Result<Option<String>> {
-        let json = match self.get(
-            &format!("/tv/{series_id}/season/{season}/episode/{episode}/external_ids"),
-            &[],
-        ) {
-            Ok(j) => j,
-            // Unknown episode: no id rather than a failed run.
-            Err(_) => return Ok(None),
-        };
-        Ok(json
-            .get("imdb_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string))
+        // An unknown episode has no id.
+        let path = format!("/tv/{series_id}/season/{season}/episode/{episode}/external_ids");
+        Ok(self.get_opt(&path, &[])?.and_then(|json| text(&json, "imdb_id")))
     }
 
     /// Download a poster (w500 rendition, ~500x750) to `dest`.
@@ -348,5 +435,133 @@ impl Tmdb {
             .and_then(|r| r.as_array())
             .and_then(|r| r.first())
             .cloned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A Tmdb that talks to this machine, where each connection gets the
+    /// next of `answers`; joining the thread gives the paths asked for.
+    fn stand_in(answers: Vec<(u16, Value)>) -> (Tmdb, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut tmdb = Tmdb::new("key".into(), "us");
+        tmdb.base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = std::thread::spawn(move || {
+            let mut paths = Vec::new();
+            for (status, body) in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map(Result::unwrap);
+                let request = lines.next().unwrap();
+                paths.push(request.split([' ', '?']).nth(1).unwrap().to_string());
+                lines.find(String::is_empty);
+                let body = body.to_string();
+                write!(stream, "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+            paths
+        });
+        (tmdb, asked)
+    }
+
+    #[test]
+    fn a_passing_failure_is_asked_again_and_a_lasting_one_is_not() {
+        let (tmdb, asked) = stand_in(vec![(503, json!({})), (429, json!({})), (200, json!({"title": "Heat"}))]);
+        assert_eq!(tmdb.movie_by_id(949).unwrap().unwrap().title, "Heat");
+        assert_eq!(asked.join().unwrap(), ["/movie/949"; 3]);
+
+        let (tmdb, asked) = stand_in(vec![(500, json!({})), (500, json!({})), (500, json!({}))]);
+        assert!(tmdb.movie_by_id(949).is_err());
+        assert_eq!(asked.join().unwrap().len(), 3);
+
+        let (tmdb, asked) = stand_in(vec![(401, json!({}))]);
+        assert!(tmdb.movie_by_id(949).is_err());
+        assert_eq!(asked.join().unwrap().len(), 1, "a bad key stays bad");
+
+        let (tmdb, asked) = stand_in(vec![(404, json!({}))]);
+        assert!(tmdb.movie_by_id(949).unwrap().is_none());
+        assert_eq!(asked.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_failure_is_not_taken_for_an_unknown_season_or_episode() {
+        let (tmdb, asked) = stand_in(vec![(404, json!({})), (404, json!({}))]);
+        assert!(tmdb.season_details(1, 2).unwrap().episodes.is_empty());
+        assert_eq!(tmdb.episode_imdb_id(1, 2, 3).unwrap(), None);
+        asked.join().unwrap();
+
+        let (tmdb, asked) = stand_in((0..6).map(|_| (502, json!({}))).collect());
+        assert!(tmdb.season_details(1, 2).is_err());
+        assert!(tmdb.episode_imdb_id(1, 2, 3).is_err());
+        asked.join().unwrap();
+    }
+
+    #[test]
+    fn a_series_is_found_by_the_id_it_has() {
+        let show = || (200, json!({"name": "The Office", "external_ids": {"imdb_id": "tt0290978"}}));
+        let found = |id: i64| (200, json!({"tv_results": [{"id": id}]}));
+        let hit = || (200, json!({"results": [{"id": 2316}]}));
+        for (tmdb_id, imdb_id, answers, paths) in [
+            (Some(2996), None, vec![show()], vec!["/tv/2996"]),
+            (None, Some("tt0290978"), vec![found(2996), show()], vec!["/find/tt0290978", "/tv/2996"]),
+            (None, None, vec![hit(), show()], vec!["/search/tv", "/tv/2316"]),
+            // An id TMDB doesn't know: by name after all.
+            (None, Some("tt0"), vec![(200, json!({"tv_results": []})), hit(), show()], vec!["/find/tt0", "/search/tv", "/tv/2316"]),
+            (Some(1), None, vec![(404, json!({})), hit(), show()], vec!["/tv/1", "/search/tv", "/tv/2316"]),
+        ] {
+            let (tmdb, asked) = stand_in(answers);
+            let info = tmdb.series("the office", tmdb_id, imdb_id).unwrap().unwrap();
+            assert_eq!((info.name.as_str(), info.imdb_id.as_deref()), ("The Office", Some("tt0290978")));
+            assert_eq!(asked.join().unwrap(), paths);
+        }
+    }
+
+    /// Shapes as in TMDB's published API description.
+    #[test]
+    fn a_films_billing() {
+        let release = |certification: &str, kind: i64| json!({"certification": certification, "type": kind});
+        let details = json!({
+            "tagline": "Mischief. Mayhem. Soap.",
+            "production_companies": [{"name": "A"}, {"name": "B"}, {"name": "C"}, {"name": "D"}],
+            "credits": {"cast": [
+                {"name": "Edward Norton", "character": "The Narrator", "order": 0},
+                {"name": "Somebody", "character": "", "order": 1},
+                {"name": "", "character": "Nobody", "order": 2}]},
+            "release_dates": {"results": [
+                {"iso_3166_1": "GB", "release_dates": [release("18", 3)]},
+                {"iso_3166_1": "US", "release_dates": [release("", 1), release("NR", 5), release("R", 3)]},
+                {"iso_3166_1": "FR", "release_dates": [release("", 3)]}]},
+        });
+        let billing = movie_billing(&details, "US");
+        assert_eq!(billing.tagline.as_deref(), Some("Mischief. Mayhem. Soap."));
+        assert_eq!(billing.certificate.as_deref(), Some("R"), "the cinema's, not the disc's");
+        assert_eq!(billing.studios, ["A", "B", "C"]);
+        assert_eq!(billing.cast, [
+            CastMember { name: "Edward Norton".into(), role: Some("The Narrator".into()) },
+            CastMember { name: "Somebody".into(), role: None },
+        ]);
+        assert_eq!(movie_billing(&details, "GB").certificate.as_deref(), Some("18"));
+        for unknown in ["FR", "CA"] {
+            assert_eq!(movie_billing(&details, unknown).certificate, None);
+        }
+        assert_eq!(movie_billing(&json!({"tagline": ""}), "US"), Billing::default());
+    }
+
+    #[test]
+    fn a_series_billing() {
+        let regular = |n: usize| json!({"name": format!("P{n}"), "roles": [{"character": format!("R{n}")}, {"character": "x"}]});
+        let details = json!({
+            "tagline": "Winter Is Coming",
+            "networks": [{"name": "HBO"}],
+            "content_ratings": {"results": [{"iso_3166_1": "DE", "rating": "16"}, {"iso_3166_1": "US", "rating": "TV-MA"}]},
+            "aggregate_credits": {"cast": (0..40).map(regular).collect::<Vec<_>>()},
+        });
+        let billing = series_billing(&details, "US");
+        assert_eq!(billing.certificate.as_deref(), Some("TV-MA"));
+        assert_eq!(billing.studios, ["HBO"]);
+        assert_eq!(billing.cast.len(), Billing::MAX_CAST);
+        assert_eq!(billing.cast[1], CastMember { name: "P1".into(), role: Some("R1".into()) });
     }
 }

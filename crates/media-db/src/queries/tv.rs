@@ -1,8 +1,8 @@
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
-use crate::models::{BrowseItem, MediaKind, TechInfo};
-use crate::queries::{files, merge_renditions, stream_columns, streams_from_row};
+use crate::models::{Billing, BrowseItem, MediaKind, TechInfo};
+use crate::queries::{billing_from_row, files, merge_renditions, stream_columns, streams_from_row};
 
 /// Write a fully-extracted episode in one transaction and mark it ready.
 pub fn finalize_episode(
@@ -34,11 +34,14 @@ pub fn finalize_episode(
     Ok(())
 }
 
+/// The name comparison is in this order for tv_series' NOCASE to apply.
 const EPISODE_SELECT: &str = concat!("
     SELECT f.id, f.mime, f.size, f.duration_ms, f.width, f.height,
            t.series, t.season, t.episode, t.title, f.art IS NOT NULL, t.rating,
-           t.imdb_id, t.plot, t.aired, ", stream_columns!(), "
+           t.imdb_id, t.plot, t.aired,
+           s.genres, NULL, s.certificate, s.studios, s.actors, ", stream_columns!(), "
     FROM tv_episodes t JOIN files f ON f.id = t.file_id
+    LEFT JOIN tv_series s ON s.name = t.series
     WHERE f.status = 'ready'");
 
 fn episode_from_row(row: &Row) -> rusqlite::Result<BrowseItem> {
@@ -61,7 +64,9 @@ fn episode_from_row(row: &Row) -> rusqlite::Result<BrowseItem> {
     item.plot = row.get(13)?;
     item.aired = row.get(14)?;
     item.episode_title = Some(item.title.clone());
-    item.streams = streams_from_row(row, 15)?;
+    item.genre = row.get(15)?;
+    item.billing = billing_from_row(row, 16)?;
+    item.streams = streams_from_row(row, 20)?;
     Ok(item)
 }
 
@@ -196,22 +201,26 @@ pub struct SeriesMeta {
     pub imdb_id: Option<String>,
     /// First air date (ISO), from tvshow.nfo <premiered>.
     pub premiered: Option<String>,
+    /// Comma-separated.
+    pub genres: Option<String>,
+    pub billing: Billing,
 }
 
-pub fn upsert_series(
-    conn: &Connection,
-    name: &str,
-    plot: Option<&str>,
-    rating: Option<f64>,
-    imdb_id: Option<&str>,
-    premiered: Option<&str>,
-) -> Result<()> {
+pub fn upsert_series(conn: &Connection, name: &str, meta: &SeriesMeta) -> Result<()> {
+    let billing = &meta.billing;
     conn.execute(
-        "INSERT INTO tv_series(name, plot, rating, imdb_id, premiered) VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO tv_series(name, plot, rating, imdb_id, premiered, genres,
+                               tagline, certificate, studios, actors)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(name) DO UPDATE SET
              plot = excluded.plot, rating = excluded.rating, imdb_id = excluded.imdb_id,
-             premiered = excluded.premiered",
-        params![name, plot, rating, imdb_id, premiered],
+             premiered = excluded.premiered, genres = excluded.genres,
+             tagline = excluded.tagline, certificate = excluded.certificate,
+             studios = excluded.studios, actors = excluded.actors",
+        params![
+            name, meta.plot, meta.rating, meta.imdb_id, meta.premiered, meta.genres,
+            billing.tagline, billing.certificate, billing.studios_column(), billing.actors_column()
+        ],
     )?;
     Ok(())
 }
@@ -226,11 +235,20 @@ pub fn upsert_season(conn: &Connection, series: &str, season: i64, plot: Option<
 }
 
 pub fn series_info(conn: &Connection, series: &str) -> Result<Option<SeriesMeta>> {
-    let mut stmt =
-        conn.prepare("SELECT plot, rating, imdb_id, premiered FROM tv_series WHERE name = ?1")?;
+    let mut stmt = conn.prepare(
+        "SELECT plot, rating, imdb_id, premiered, genres, tagline, certificate, studios, actors
+         FROM tv_series WHERE name = ?1",
+    )?;
     Ok(stmt
         .query_row([series], |r| {
-            Ok(SeriesMeta { plot: r.get(0)?, rating: r.get(1)?, imdb_id: r.get(2)?, premiered: r.get(3)? })
+            Ok(SeriesMeta {
+                plot: r.get(0)?,
+                rating: r.get(1)?,
+                imdb_id: r.get(2)?,
+                premiered: r.get(3)?,
+                genres: r.get(4)?,
+                billing: billing_from_row(r, 5)?,
+            })
         })
         .optional()?)
 }
