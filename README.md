@@ -126,8 +126,8 @@ downloads), a directory-level `cover.jpg`/`folder.jpg`/`front.jpg` (music), or a
 picture embedded in the audio tags. Adding or changing artwork is picked up by the
 watcher immediately, or by the next reconcile pass.
 
-**Folders that only sort things** (By Genre, 1990s, a director, a music genre, the sections
-themselves) have no art of their own, so the server draws it: up to three posters or album
+**Folders that only sort things** (By Genre, 1990s, a director, a franchise, a music genre,
+the sections themselves) have no art of their own, so the server draws it: up to three posters or album
 covers from the folder, fanned over a blur of the front one, with the folder's name below. A
 folder with no pictures in it gets its name on a plain colour. Each also gets a description,
 such as "95 films, 1941–2026, including The Godfather and Se7en".
@@ -145,7 +145,7 @@ such as "95 films, 1941–2026, including The Godfather and Se7en".
   It shows the next time a client lists the folder.
 - A **director** has their portrait in front of their films, once media-enrich has fetched
   it (see below); one TMDB has no photo of has the films alone.
-- Franchises, series, seasons and albums keep the art they have. In the Folders views a
+- Series, seasons and albums keep the art they have. In the Folders views a
   directory with one film or series in it has that one's poster, and one with no pictures
   stays plain; the web pages list directories as text.
 
@@ -672,8 +672,8 @@ The pages are server-rendered from the same tree UPnP clients browse, at the sam
   added, 4K, each genre and, with a profile, "Not seen" — which adds `?unseen=1` and stays
   on while moving between the pills. Year, decade, director, franchise, rating and folders
   are beside the heading. Any other list of films (a year, a director, search results) is a
-  wall too; a film without a poster keeps its place with its name. Years, decades, directors
-  and ratings are walls of the pictures the server draws for them (see Cover art). Folder
+  wall too; a film without a poster keeps its place with its name. Years, decades, directors,
+  franchises and ratings are walls of the pictures the server draws for them (see Cover art). Folder
   views list files a line each, as they are on disk.
 - **Series** is posters again, and a series or season opens on a banner with its plot and a
   Play button that knows where the viewer is ("Resume S02E03", or the next unseen one).

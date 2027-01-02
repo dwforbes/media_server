@@ -250,7 +250,7 @@ fn plan(
     let sorts = matches!(
         parent,
         Root | Movies | MoviesByYear | MoviesByDecade | MoviesByGenre | MoviesByDirector | MoviesByRating
-            | MoviesFolders | Music | MusicArtists | MusicByGenre | MusicFolders | Tv | TvFolders | Dir { .. }
+            | MoviesByFranchise | MoviesFolders | Music | MusicArtists | MusicByGenre | MusicFolders | Tv | TvFolders | Dir { .. }
     );
     if !sorts {
         return Default::default();
@@ -366,7 +366,7 @@ fn pools(conn: &Connection, parent: &ObjectId, recent_count: usize) -> Result<(W
                 pool(MoviesByDecade, dated()),
                 pool(MoviesByGenre, works.of(art::by_movie_genre(conn)?.into_values().flatten())),
                 pool(MoviesByDirector, works.of(art::by_director(conn)?.into_values().flatten())),
-                pool(MoviesByFranchise, works.of(art::in_franchises(conn)?)),
+                pool(MoviesByFranchise, franchises(conn, &works)?.into_iter().flat_map(|p| p.works).collect()),
                 pool(MoviesByRating, all()),
                 pool(MoviesFolders, all()),
             ]
@@ -383,6 +383,7 @@ fn pools(conn: &Connection, parent: &ObjectId, recent_count: usize) -> Result<(W
         }
         MoviesByGenre => grouped(&works, art::by_movie_genre(conn)?, MoviesGenre),
         MoviesByDirector => grouped(&works, art::by_director(conn)?, MoviesDirector),
+        MoviesByFranchise => franchises(conn, &works)?,
         MoviesByRating => {
             let bucket = |w: &Work| match w.rating {
                 Some(r) => RATING_BUCKETS.iter().position(|(_, lo, hi)| (*lo..*hi).contains(&r)),
@@ -425,6 +426,16 @@ fn pools(conn: &Connection, parent: &ObjectId, recent_count: usize) -> Result<(W
         _ => Vec::new(),
     };
     Ok((works, pools))
+}
+
+/// The franchises as they are listed, each with its films.
+fn franchises(conn: &Connection, works: &Works) -> Result<Vec<Pool>> {
+    let mut members = art::by_franchise(conn)?;
+    let listed = movies::franchises(conn)?.into_iter().map(|(name, _)| {
+        let films = works.of(members.remove(&name.to_ascii_lowercase()).unwrap_or_default());
+        Pool { id: ObjectId::MoviesFranchise(name).to_id(), works: films, newest: false }
+    });
+    Ok(listed.collect())
 }
 
 fn grouped<K>(works: &Works, groups: HashMap<K, Vec<i64>>, id: impl Fn(K) -> ObjectId) -> Vec<Pool> {
@@ -480,7 +491,8 @@ fn choose(works: &[Work], pools: &[Pool], week: u64) -> Vec<Vec<usize>> {
     out
 }
 
-/// A line on what is in a folder, naming what is on its picture.
+/// A line on what is in a folder: all of it in order of release if that is
+/// three at most, else how much, naming what is on its picture.
 fn describe(works: &[Work], pool: &[usize], picks: &[usize]) -> Option<String> {
     let noun = match works[*pool.first()?].kind {
         MediaKind::Movies => "films",
@@ -489,6 +501,9 @@ fn describe(works: &[Work], pool: &[usize], picks: &[usize]) -> Option<String> {
     };
     let mut named: Vec<usize> = picks.to_vec();
     named.extend(best_first(works, pool).into_iter().filter(|w| !picks.contains(w)));
+    if pool.len() <= 3 {
+        named.sort_by_key(|w| (works[*w].year.is_none(), works[*w].year, *w));
+    }
     let named: Vec<&str> = named.iter().map(|w| works[*w].title.as_str()).filter(|t| *t != "Unknown Album").collect();
     let years = || pool.iter().filter_map(|w| works[*w].year);
     Some(match (pool.len(), named.as_slice()) {
@@ -708,8 +723,8 @@ mod tests {
         let about = |films: &[Work], pool: &[usize], picks: &[usize]| describe(films, pool, picks);
         assert_eq!(about(&films, &[], &[]), None);
         assert_eq!(about(&films, &[0], &[0]).unwrap(), "Film 0 (1990)");
-        assert_eq!(about(&films, &[0, 1], &[1, 0]).unwrap(), "Film 1 and Film 0");
-        assert_eq!(about(&films, &[0, 1, 2], &[1]).unwrap(), "Film 1, Film 2 and Film 0");
+        assert_eq!(about(&films, &[0, 1], &[1, 0]).unwrap(), "Film 0 and Film 1");
+        assert_eq!(about(&films, &[0, 1, 2], &[1]).unwrap(), "Film 0, Film 1 and Film 2");
         // Those on the picture first, then the best.
         assert_eq!(about(&films, &[0, 1, 2, 3], &[2]).unwrap(), "4 films, 1990–1993, including Film 2 and Film 1");
         for film in &mut films {
@@ -723,8 +738,8 @@ mod tests {
         assert_eq!(about(&films, &[0, 1, 2, 3], &[]).unwrap(), "4 albums");
     }
 
-    /// Two thrillers and a comedy, with posters but for the comedy. The
-    /// first has a director.
+    /// Two thrillers of one franchise, spelled two ways, and a comedy of
+    /// another; with posters but for the comedy. The first has a director.
     fn library(dir: &Path) -> Arc<AppState> {
         let _ = std::fs::remove_dir_all(dir);
         let media = dir.join("films");
@@ -732,14 +747,14 @@ mod tests {
         let mut conn = media_db::open_rw(&dir.join("media.db")).unwrap();
         let root = files::sync_roots(&conn, &[(media.to_string_lossy().into_owned(), MediaKind::Movies)]).unwrap()[0].id;
         let (mut shade, directors) = (0, ["Mann: \"M\"".to_string()]);
-        for (path, title, year, genre, rating) in [
-            ("Heat/Heat.mp4", "Heat", 1995, "Thriller", 8.3),
-            ("Ronin.mp4", "Ronin", 1998, "Thriller", 7.2),
-            ("Clue.mp4", "Clue", 1985, "Comedy", 7.2),
+        for (path, title, year, genre, rating, franchise) in [
+            ("Heat/Heat.mp4", "Heat", 1995, "Thriller", 8.3, "Heists"),
+            ("Ronin.mp4", "Ronin", 1998, "Thriller", 7.2, "HEISTS"),
+            ("Clue.mp4", "Clue", 1985, "Comedy", 7.2, "Clue"),
         ] {
             let id = files::upsert_pending(&conn, root, path, 1, 1, MediaKind::Movies, "video/mp4").unwrap();
             movies::finalize_movie(
-                &mut conn, id, &TechInfo::default(), title, title, Some(year), Some(rating), None, None, None,
+                &mut conn, id, &TechInfo::default(), title, title, Some(year), Some(rating), None, None, Some(franchise),
                 &[genre.into()], if title == "Heat" { &directors } else { &[] }, &Billing::default(),
             )
             .unwrap();
@@ -875,6 +890,25 @@ mod tests {
         let before = genre().await;
         std::fs::remove_file(dir.join("portraits/Thriller.jpg")).unwrap();
         assert_eq!(genre().await, before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_franchise_has_its_films_fanned() {
+        let dir = std::env::temp_dir().join(format!("folder-art-set-test-{}", std::process::id()));
+        let state = library(&dir);
+        let franchises = listed(&state, &ObjectId::MoviesByFranchise).await;
+        let [(name, picture, about)] = franchises.as_slice() else { panic!("{franchises:?}") };
+        assert!(name.eq_ignore_ascii_case("heists"));
+        assert_eq!(about.as_deref(), Some("Heat and Ronin"));
+        let picture = picture.as_deref().unwrap();
+        assert!(picture.starts_with("/folder-art/mv:set:"), "{picture}");
+        let (status, caching, mime, _) = fetch(&state, picture, None).await;
+        assert!(status == 200 && caching.contains("immutable") && mime == "image/jpeg", "{status} {caching} {mime}");
+        // And the folder of them all counts what it lists: not Clue.
+        let sections = listed(&state, &ObjectId::Movies).await;
+        let all = sections.iter().find(|(title, ..)| title == "By Franchise").unwrap();
+        assert_eq!(all.2.as_deref(), Some("Heat and Ronin"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

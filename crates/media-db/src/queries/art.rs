@@ -119,11 +119,10 @@ pub fn by_artist(conn: &Connection) -> Result<Members<String>> {
     members(conn, &format!("SELECT {DISPLAY_ARTIST}, mu.file_id FROM music_tracks mu ORDER BY mu.file_id"))
 }
 
-/// Films in a franchise, whichever it is.
-pub fn in_franchises(conn: &Connection) -> Result<Vec<i64>> {
-    let mut stmt = conn.prepare("SELECT file_id FROM movies WHERE collection != '' ORDER BY file_id")?;
-    let rows = stmt.query_map([], |r| r.get(0))?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+/// By the franchise's name in (ASCII) lower case, as the listing takes two
+/// spellings for one. Also those the listing leaves out for having one film.
+pub fn by_franchise(conn: &Connection) -> Result<Members<String>> {
+    members(conn, "SELECT lower(collection), file_id FROM movies WHERE collection != '' ORDER BY file_id")
 }
 
 /// Every ready file under a source root, with its path there.
